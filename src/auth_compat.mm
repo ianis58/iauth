@@ -475,7 +475,7 @@ id dict_get_ci(NSDictionary* dict, NSString* key) {
 
 // iCloud setup RemoteUI pages (e.g. /setup/iosbuddy/ui/genericTermsUI): always worth logging.
 bool url_is_icloud_setup_ui(NSURL* url) {
-  return url_is_icloud_host(url.absoluteString) && [url.path hasPrefix:@"/setup/iosbuddy/"];
+  return url_is_icloud_host(url.absoluteString) && [url.path hasPrefix:@"/setup/iosbuddy/ui/"];
 }
 
 void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, const char* tag) {
@@ -1515,6 +1515,63 @@ static void hook_aa_add_devid_hdr(id self, SEL _cmd) {
   }
 }
 
+// Credential of the last iCloud login request in this process. Memory only, never logged.
+static pthread_mutex_t g_login_cred_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSString* g_login_auth = nil;
+static NSString* g_login_adsid = nil;
+static int64_t g_login_cred_ms = 0;
+constexpr int64_t kLoginCredTtlMs = 5 * 60 * 1000;
+
+static void remember_login_credential(NSURLRequest* req) {
+  NSString* auth = [req valueForHTTPHeaderField:@"Authorization"];
+  if (auth.length == 0) return;
+  pthread_mutex_lock(&g_login_cred_mu);
+  g_login_auth = [auth copy];
+  g_login_adsid = [[req valueForHTTPHeaderField:@"X-Apple-ADSID"] copy];
+  g_login_cred_ms = monotonic_ms();
+  pthread_mutex_unlock(&g_login_cred_mu);
+}
+
+static bool recent_login_credential(NSString** auth_out, NSString** adsid_out) {
+  pthread_mutex_lock(&g_login_cred_mu);
+  bool ok = g_login_auth != nil && monotonic_ms() - g_login_cred_ms < kLoginCredTtlMs;
+  if (!ok) {
+    g_login_auth = nil;
+    g_login_adsid = nil;
+  }
+  *auth_out = g_login_auth;
+  *adsid_out = g_login_adsid;
+  pthread_mutex_unlock(&g_login_cred_mu);
+  return ok;
+}
+
+// Pages iCloud shows in the middle of a sign-in (e.g. Terms after login answers 409) are checked
+// like the login itself, which carries X-Apple-MD / X-Apple-MD-M. The stock code leaves these out
+// while the account has no DSID yet (see hook_aa_dev_prov_info), and Apple answers 401.
+static void align_setup_ui_auth(NSMutableURLRequest* req, NSDictionary* hdrs) {
+  if (!url_is_icloud_setup_ui(req.URL)) return;
+  id md = hdrs[@"X-Apple-I-MD"];
+  id mdm = hdrs[@"X-Apple-I-MD-M"];
+  if ([md isKindOfClass:[NSString class]] && [(NSString*)md length] > 0 &&
+      [mdm isKindOfClass:[NSString class]] && [(NSString*)mdm length] > 0) {
+    [req setValue:(NSString*)md forHTTPHeaderField:@"X-Apple-MD"];
+    [req setValue:(NSString*)mdm forHTTPHeaderField:@"X-Apple-MD-M"];
+  }
+  // Only fill in what is missing: a credential set by the system always wins.
+  NSString* auth = nil;
+  NSString* adsid = nil;
+  if ([req.URL.scheme.lowercaseString isEqualToString:@"https"] &&
+      [req.URL.host.lowercaseString hasPrefix:@"setup.icloud.com"] &&
+      [req valueForHTTPHeaderField:@"Authorization"].length == 0 &&
+      recent_login_credential(&auth, &adsid)) {
+    [req setValue:auth forHTTPHeaderField:@"Authorization"];
+    if (adsid.length > 0 && [req valueForHTTPHeaderField:@"X-Apple-ADSID"].length == 0) {
+      [req setValue:adsid forHTTPHeaderField:@"X-Apple-ADSID"];
+    }
+    logf("SetupUI reused login credential for %s", req.URL.path.UTF8String ?: "/");
+  }
+}
+
 // WebView / ResourceLoadDelegate / RUIHTTPRequest header alignment
 static void align_webview_request(NSMutableURLRequest* req) {
   if (![req isKindOfClass:[NSMutableURLRequest class]] || !req.URL) return;
@@ -1528,6 +1585,7 @@ static void align_webview_request(NSMutableURLRequest* req) {
       [req setValue:(NSString*)v forHTTPHeaderField:k];
     }
   }
+  align_setup_ui_auth(req, hdrs);
   apply_gsa_identity_to_mreq(req, hdrs, "webview");
 }
 
@@ -1603,14 +1661,49 @@ static NSString* visible_vc_summary() {
   return out.length > 0 ? out : @"none";
 }
 
+static NSString* join_key_names(NSDictionary* d);
+static NSString* loggable_code(id v);
+
+// Describes an Authorization header without revealing it: scheme, kind of user name, lengths and
+// whether it is the one the login request used.
+static NSString* describe_auth(NSString* auth) {
+  if (auth.length == 0) return @"none";
+  NSString* loginAuth = nil;
+  NSString* loginAdsid = nil;
+  (void)recent_login_credential(&loginAuth, &loginAdsid);
+  int same = [auth isEqualToString:loginAuth] ? 1 : 0;
+  if (![auth hasPrefix:@"Basic "]) {
+    return [NSString stringWithFormat:@"other(%lu) sameAsLogin=%d", (unsigned long)auth.length, same];
+  }
+  NSData* raw = [[NSData alloc] initWithBase64EncodedString:[auth substringFromIndex:6]
+                                                    options:NSDataBase64DecodingIgnoreUnknownCharacters];
+  NSString* dec = raw ? [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] : nil;
+  NSRange colon = dec ? [dec rangeOfString:@":"] : NSMakeRange(NSNotFound, 0);
+  if (colon.location == NSNotFound) {
+    return [NSString stringWithFormat:@"Basic(undecoded) sameAsLogin=%d", same];
+  }
+  NSString* user = [dec substringToIndex:colon.location];
+  NSCharacterSet* notDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+  const char* kind = "other";
+  if (user.length == 0) kind = "empty";
+  else if ([user isEqualToString:@"(null)"]) kind = "null";
+  else if ([user rangeOfString:@"@"].location != NSNotFound) kind = "email";
+  else if ([user rangeOfCharacterFromSet:notDigits].location == NSNotFound) kind = "dsid";
+  else if ([user isEqualToString:loginAdsid]) kind = "adsid";
+  return [NSString stringWithFormat:@"Basic(user=%s secret=%lu) sameAsLogin=%d", kind,
+          (unsigned long)(dec.length - colon.location - 1), same];
+}
+
 static void trace_setup_ui_task(NSURLSessionTask* task) {
   static std::atomic<uint32_t> s_seq{0};
   uint32_t seq = s_seq.fetch_add(1, std::memory_order_relaxed) + 1;
   if (seq > 12) return;
   NSURLRequest* req = task.originalRequest;
-  logf("SetupUI #%u start %s %s body=%lu", seq, req.HTTPMethod.UTF8String ?: "?",
-       req.URL.path.UTF8String ?: "/", static_cast<unsigned long>(req.HTTPBody.length));
-  for (int delay_s : {2, 10, 30}) {
+  logf("SetupUI #%u start %s %s body=%lu auth=%s hkeys=[%s]", seq, req.HTTPMethod.UTF8String ?: "?",
+       req.URL.path.UTF8String ?: "/", static_cast<unsigned long>(req.HTTPBody.length),
+       describe_auth([req valueForHTTPHeaderField:@"Authorization"]).UTF8String,
+       join_key_names(req.allHTTPHeaderFields).UTF8String ?: "none");
+  for (int delay_s : {3, 20}) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_s * static_cast<int64_t>(NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
       NSHTTPURLResponse* hr = [task.response isKindOfClass:[NSHTTPURLResponse class]]
@@ -1622,6 +1715,12 @@ static void trace_setup_ui_task(NSURLSessionTask* task) {
            err.domain.UTF8String ?: "none", static_cast<long>(err.code),
            (hr.URL.path ?: task.currentRequest.URL.path).UTF8String ?: "/",
            visible_vc_summary().UTF8String ?: "none");
+      if (delay_s == 3 && hr.statusCode >= 400) {
+        NSString* reason = [hr valueForHTTPHeaderField:@"x-apple-reason-code"] ?:
+                           [hr valueForHTTPHeaderField:@"X-MMe-Error"];
+        logf("SetupUI #%u error reason=%s rhkeys=[%s]", seq, loggable_code(reason).UTF8String,
+             join_key_names(hr.allHeaderFields).UTF8String ?: "none");
+      }
     });
   }
 }
@@ -1827,6 +1926,7 @@ static id align_aa_token_exchange_req(id reqObj, const char* tag) {
     [mreq setValue:md forHTTPHeaderField:@"X-Apple-MD"];
     [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
   }
+  remember_login_credential(mreq);
   NSString* hkeys = join_key_names(mreq.allHTTPHeaderFields);
   NSString* auth = [mreq valueForHTTPHeaderField:@"Authorization"];
   NSString* authScheme = @"none";
