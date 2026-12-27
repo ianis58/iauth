@@ -1767,9 +1767,42 @@ static void hook_rui_load_req(id self, SEL _cmd, NSMutableURLRequest* req) {
   if (orig_rui_load_req) orig_rui_load_req(self, _cmd, req);
 }
 
+static NSData* fetch_nac_relay_sig(NSData* data);
+
+// Completes a setup page request with what the accepted login request also carries: the Absinthe
+// signature of the body and the client time, time zone and locale. Settings asks up to three
+// times per sign-in; from the second time on X-Apple-GS-Token, which the login does not send, is
+// left out as well.
+static void mirror_login_on_setup_ui(NSMutableURLRequest* req) {
+  if (!g_is_preferences || ![req isKindOfClass:[NSMutableURLRequest class]] ||
+      !url_is_icloud_setup_ui(req.URL)) {
+    return;
+  }
+  static std::atomic<uint32_t> s_attempt{0};
+  uint32_t attempt = s_attempt.fetch_add(1, std::memory_order_relaxed) + 1;
+  NSDictionary* hdrs = fetch_anisette_json(false);
+  for (NSString* k in @[@"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone"]) {
+    id v = hdrs[k];
+    if ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0) {
+      [req setValue:(NSString*)v forHTTPHeaderField:k];
+    }
+  }
+  NSString* locale = [[NSLocale currentLocale] localeIdentifier];
+  if (locale.length > 0) [req setValue:locale forHTTPHeaderField:@"X-Apple-I-Locale"];
+  NSData* sig = req.HTTPBody.length > 0 ? fetch_nac_relay_sig(req.HTTPBody) : nil;
+  if (sig.length > 0) {
+    [req setValue:[sig base64EncodedStringWithOptions:0] forHTTPHeaderField:@"X-MMe-Nas-Qualify"];
+  }
+  bool drop_gs = attempt % 3 != 1;
+  if (drop_gs) [req setValue:nil forHTTPHeaderField:@"X-Apple-GS-Token"];
+  logf("SetupUI mirror login attempt=%u nac=%lu gsToken=%s", attempt,
+       static_cast<unsigned long>(sig.length), drop_gs ? "dropped" : "kept");
+}
+
 static void (*orig_rui_load_req_main)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_rui_load_req_main(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
+  mirror_login_on_setup_ui(req);
   install_setup_ui_trace(req);
   if (orig_rui_load_req_main) orig_rui_load_req_main(self, _cmd, req);
 }
@@ -2065,6 +2098,28 @@ static NSString* loggable_code(id v) {
   return str;
 }
 
+// Scheme, host, path and query key names of a link. Path parts that could identify an account
+// (long, or containing '@' or 6+ digits) and all query values are left out.
+static NSString* loggable_link(id v) {
+  if (![v isKindOfClass:[NSString class]] || [(NSString*)v length] == 0) return @"none";
+  NSURLComponents* c = [NSURLComponents componentsWithString:(NSString*)v];
+  if (!c) return @"(text)";
+  if (c.scheme.length == 0) return loggable_code(v);
+  NSMutableString* out = [NSMutableString stringWithFormat:@"%@://%@", c.scheme, c.host ?: @""];
+  for (NSString* part in [c.path componentsSeparatedByString:@"/"]) {
+    if (part.length == 0) continue;
+    NSUInteger digits = 0;
+    for (NSUInteger i = 0; i < part.length; ++i) {
+      unichar ch = [part characterAtIndex:i];
+      if (ch >= '0' && ch <= '9') ++digits;
+    }
+    bool hide = part.length > 40 || digits >= 6 || [part rangeOfString:@"@"].location != NSNotFound;
+    [out appendFormat:@"/%@", hide ? @"*" : part];
+  }
+  for (NSURLQueryItem* q in c.queryItems) [out appendFormat:@" ?%@", loggable_code(q.name)];
+  return out;
+}
+
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 static aa_resp_init_fn_t orig_aa_resp_init_media = nullptr;
@@ -2104,6 +2159,10 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
                path.UTF8String ?: "/", httpSt, loggable_code(pd[@"ErrorID"]).UTF8String,
                loggable_code(pd[@"DialogType"]).UTF8String,
                loggable_code(pd[@"localizedError"]).UTF8String);
+          logf("AAResponse links default=%s alternate=%s help=%s",
+               loggable_link(pd[@"DefaultButtonLink"]).UTF8String,
+               loggable_link(pd[@"AlternateButtonLink"]).UTF8String,
+               loggable_link(pd[@"HelpLink"]).UTF8String);
         }
       }
     }
