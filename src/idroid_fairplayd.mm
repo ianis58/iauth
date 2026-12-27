@@ -60,7 +60,7 @@
 #include "fairplay/fairplay_credential.h"
 
 #ifndef IDROID_PKG_VERSION
-#define IDROID_PKG_VERSION "0.6.0"
+#define IDROID_PKG_VERSION "0.6.1"
 #endif
 
 @interface IDroidFairPlayDownloadDelegate : NSObject <NSURLSessionTaskDelegate>
