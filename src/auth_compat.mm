@@ -473,6 +473,11 @@ id dict_get_ci(NSDictionary* dict, NSString* key) {
   return nil;
 }
 
+// iCloud setup RemoteUI pages (e.g. /setup/iosbuddy/ui/genericTermsUI): always worth logging.
+bool url_is_icloud_setup_ui(NSURL* url) {
+  return url_is_icloud_host(url.absoluteString) && [url.path hasPrefix:@"/setup/iosbuddy/"];
+}
+
 void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, const char* tag) {
   if (!mreq) return;
   NSString* urlStr = mreq.URL.absoluteString;
@@ -511,7 +516,7 @@ void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, c
     [mreq setValue:srl forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
   }
   static std::atomic<uint32_t> s_align_log{0};
-  if (s_align_log.fetch_add(1, std::memory_order_relaxed) < 20) {
+  if (url_is_icloud_setup_ui(mreq.URL) || s_align_log.fetch_add(1, std::memory_order_relaxed) < 20) {
     logf("aligned %s host=%s path=%s", tag,
          mreq.URL.host.UTF8String ?: "?", mreq.URL.path.UTF8String ?: "/");
   }
@@ -1554,15 +1559,119 @@ static void hook_ak_srl_sign_common(id self, SEL _cmd, NSMutableURLRequest* req)
   align_webview_request(req);
 }
 
+// --- iCloud setup RemoteUI trace (Preferences only) ---
+// Logs status, content type, sizes, error codes and view controller class names. Never logs
+// bodies, header values or query strings.
+
+static void append_vc_chain(NSMutableString* out, id vc) {
+  SEL topSel = sel_registerName("topViewController");
+  SEL presentedSel = sel_registerName("presentedViewController");
+  for (int depth = 0; vc && depth < 8; ++depth) {
+    [out appendFormat:@"%s%s", depth ? ">" : "", object_getClassName(vc)];
+    if ([vc respondsToSelector:topSel]) {
+      id top = ((id (*)(id, SEL))objc_msgSend)(vc, topSel);
+      if (top) [out appendFormat:@"(%s)", object_getClassName(top)];
+    }
+    vc = [vc respondsToSelector:presentedSel]
+        ? ((id (*)(id, SEL))objc_msgSend)(vc, presentedSel) : nil;
+  }
+}
+
+// Main thread only.
+static NSString* visible_vc_summary() {
+  Class appCls = objc_getClass("UIApplication");
+  SEL sharedSel = sel_registerName("sharedApplication");
+  SEL scenesSel = sel_registerName("connectedScenes");
+  SEL windowsSel = sel_registerName("windows");
+  SEL rootSel = sel_registerName("rootViewController");
+  if (!appCls || ![appCls respondsToSelector:sharedSel]) return @"none";
+  id app = ((id (*)(id, SEL))objc_msgSend)((id)appCls, sharedSel);
+  if (![app respondsToSelector:scenesSel]) return @"none";
+  NSMutableString* out = [NSMutableString string];
+  NSSet* scenes = ((id (*)(id, SEL))objc_msgSend)(app, scenesSel);
+  for (id scene in scenes) {
+    if (![scene respondsToSelector:windowsSel]) continue;
+    NSArray* windows = ((id (*)(id, SEL))objc_msgSend)(scene, windowsSel);
+    for (id window in windows) {
+      if (![window respondsToSelector:rootSel]) continue;
+      id root = ((id (*)(id, SEL))objc_msgSend)(window, rootSel);
+      if (!root) continue;
+      if (out.length > 0) [out appendString:@" | "];
+      append_vc_chain(out, root);
+    }
+  }
+  return out.length > 0 ? out : @"none";
+}
+
+static void trace_setup_ui_task(NSURLSessionTask* task) {
+  static std::atomic<uint32_t> s_seq{0};
+  uint32_t seq = s_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (seq > 12) return;
+  NSURLRequest* req = task.originalRequest;
+  logf("SetupUI #%u start %s %s body=%lu", seq, req.HTTPMethod.UTF8String ?: "?",
+       req.URL.path.UTF8String ?: "/", static_cast<unsigned long>(req.HTTPBody.length));
+  for (int delay_s : {2, 10, 30}) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_s * static_cast<int64_t>(NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+      NSHTTPURLResponse* hr = [task.response isKindOfClass:[NSHTTPURLResponse class]]
+          ? (NSHTTPURLResponse*)task.response : nil;
+      NSError* err = task.error;
+      logf("SetupUI #%u +%ds state=%ld http=%ld ct=%s bytes=%lld err=%s/%ld path=%s vc=%s", seq, delay_s,
+           static_cast<long>(task.state), hr ? static_cast<long>(hr.statusCode) : -1L,
+           hr.MIMEType.UTF8String ?: "none", static_cast<long long>(task.countOfBytesReceived),
+           err.domain.UTF8String ?: "none", static_cast<long>(err.code),
+           (hr.URL.path ?: task.currentRequest.URL.path).UTF8String ?: "/",
+           visible_vc_summary().UTF8String ?: "none");
+    });
+  }
+}
+
+static void (*orig_url_task_resume)(id, SEL) = nullptr;
+static void hook_url_task_resume(id self, SEL _cmd) {
+  static char kTracedKey;
+  NSURLSessionTask* task = (NSURLSessionTask*)self;
+  if (url_is_icloud_setup_ui(task.originalRequest.URL) &&
+      !objc_getAssociatedObject(self, &kTracedKey)) {
+    objc_setAssociatedObject(self, &kTracedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    trace_setup_ui_task(task);
+  }
+  orig_url_task_resume(self, _cmd);
+}
+
+// The concrete NSURLSessionTask class is private, so find its -resume through a task that is
+// never started. Installed only once a setup page is requested.
+static void install_setup_ui_trace(NSURLRequest* req) {
+  if (!g_is_preferences || ![req isKindOfClass:[NSURLRequest class]] ||
+      !url_is_icloud_setup_ui(req.URL)) {
+    return;
+  }
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    NSURLSession* session = [NSURLSession
+        sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
+    NSURLSessionTask* probe = [session dataTaskWithURL:[NSURL URLWithString:@"http://127.0.0.1/"]];
+    Method m = class_getInstanceMethod(object_getClass(probe), @selector(resume));
+    if (m) {
+      // Set the original first: other threads may resume tasks as soon as the hook is in place.
+      orig_url_task_resume = (void (*)(id, SEL))method_getImplementation(m);
+      method_setImplementation(m, (IMP)hook_url_task_resume);
+    }
+    logf("SetupUI trace installed=%d", m != nullptr);
+    [session invalidateAndCancel];
+  });
+}
+
 static void (*orig_rui_load_req)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_rui_load_req(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
+  install_setup_ui_trace(req);
   if (orig_rui_load_req) orig_rui_load_req(self, _cmd, req);
 }
 
 static void (*orig_rui_load_req_main)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_rui_load_req_main(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
+  install_setup_ui_trace(req);
   if (orig_rui_load_req_main) orig_rui_load_req_main(self, _cmd, req);
 }
 
@@ -1842,6 +1951,20 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
   });
 }
 
+// Returns v only when it is a short machine code (e.g. an ErrorID), so user-facing text that could
+// contain an account name or email is never logged.
+static NSString* loggable_code(id v) {
+  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v stringValue];
+  if (![v isKindOfClass:[NSString class]]) return @"none";
+  NSString* str = (NSString*)v;
+  if (str.length == 0) return @"none";
+  static NSCharacterSet* const kBad = [[NSCharacterSet
+      characterSetWithCharactersInString:
+          @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"] invertedSet];
+  if (str.length > 64 || [str rangeOfCharacterFromSet:kBad].location != NSNotFound) return @"(text)";
+  return str;
+}
+
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 static aa_resp_init_fn_t orig_aa_resp_init_media = nullptr;
@@ -1873,7 +1996,16 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if ([pl isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* pd = (NSDictionary*)pl;
+        bkeys = join_key_names(pd);
+        if (httpSt >= 400) {
+          logf("AAResponse error path=%s http=%ld ErrorID=%s DialogType=%s localizedError=%s",
+               path.UTF8String ?: "/", httpSt, loggable_code(pd[@"ErrorID"]).UTF8String,
+               loggable_code(pd[@"DialogType"]).UTF8String,
+               loggable_code(pd[@"localizedError"]).UTF8String);
+        }
+      }
     }
     logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
