@@ -473,9 +473,15 @@ id dict_get_ci(NSDictionary* dict, NSString* key) {
   return nil;
 }
 
-// iCloud setup RemoteUI pages (e.g. /setup/iosbuddy/ui/genericTermsUI): always worth logging.
+// The request that records the user's agreement after they tap Agree on the Terms page.
+bool url_is_icloud_accept_tos(NSURL* url) {
+  return url_is_icloud_host(url.absoluteString) && [url.path hasPrefix:@"/setup/iosbuddy/acceptTOS"];
+}
+
+// iCloud setup RemoteUI pages (e.g. /setup/iosbuddy/ui/genericTermsUI) and agreeing to them.
 bool url_is_icloud_setup_ui(NSURL* url) {
-  return url_is_icloud_host(url.absoluteString) && [url.path hasPrefix:@"/setup/iosbuddy/ui/"];
+  return (url_is_icloud_host(url.absoluteString) && [url.path hasPrefix:@"/setup/iosbuddy/ui/"]) ||
+         url_is_icloud_accept_tos(url);
 }
 
 void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, const char* tag) {
@@ -1767,20 +1773,44 @@ static void hook_rui_load_req(id self, SEL _cmd, NSMutableURLRequest* req) {
   if (orig_rui_load_req) orig_rui_load_req(self, _cmd, req);
 }
 
-static NSData* fetch_nac_relay_sig(NSData* data);
+// These endpoints are addressed as Settings would, not as akd: same device model and OS as the
+// rest of the sign-in, but the AppleAccount / Preferences bundle. Header set as documented by
+// wanderdev0/FindMy.py (findmy/reports/terms.py, MIT).
+constexpr const char* kSetupUiBundle = "<com.apple.AppleAccount/1.0 (com.apple.Preferences/1112.96)>";
 
-// Completes a setup page request with what the accepted login request also carries: the Absinthe
-// signature of the body and the client time, time zone and locale. Settings asks up to three
-// times per sign-in; from the second time on X-Apple-GS-Token, which the login does not send, is
-// left out as well.
-static void mirror_login_on_setup_ui(NSMutableURLRequest* req) {
+static NSString* setup_ui_client_info(NSString* gsaClientInfo) {
+  if (![gsaClientInfo isKindOfClass:[NSString class]]) return nil;
+  NSRange last = [gsaClientInfo rangeOfString:@"<" options:NSBackwardsSearch];
+  if (last.location == NSNotFound || last.location == 0) return nil;
+  return [[gsaClientInfo substringToIndex:last.location]
+      stringByAppendingString:[NSString stringWithUTF8String:kSetupUiBundle]];
+}
+
+// "<model> <os;version;build> <bundle>" -> "build"
+static NSString* client_info_build(NSString* ci) {
+  NSArray<NSString*>* groups = [ci componentsSeparatedByString:@">"];
+  if (groups.count < 2) return nil;
+  return [[groups[1] componentsSeparatedByString:@";"] lastObject];
+}
+
+// Settings asks up to three times per sign-in, so alternate two forms and let the log tell which
+// one Apple accepts: "minimal" sends only the documented headers, "stock" keeps everything iOS
+// sent. Agreeing reuses the form of the page the user is looking at.
+static void address_setup_ui_as_settings(NSMutableURLRequest* req) {
   if (!g_is_preferences || ![req isKindOfClass:[NSMutableURLRequest class]] ||
       !url_is_icloud_setup_ui(req.URL)) {
     return;
   }
   static std::atomic<uint32_t> s_attempt{0};
-  uint32_t attempt = s_attempt.fetch_add(1, std::memory_order_relaxed) + 1;
+  bool accepting = url_is_icloud_accept_tos(req.URL);
+  uint32_t attempt = accepting ? s_attempt.load(std::memory_order_relaxed)
+                               : s_attempt.fetch_add(1, std::memory_order_relaxed) + 1;
+  bool minimal = attempt % 2 == 1;
+
   NSDictionary* hdrs = fetch_anisette_json(false);
+  NSString* ci = setup_ui_client_info(hdrs[@"X-Idroid-GSA-Client-Info"]);
+  if (ci) [req setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+  [req setValue:@"repairSteps=" forHTTPHeaderField:@"Cookie"];
   for (NSString* k in @[@"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone"]) {
     id v = hdrs[k];
     if ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0) {
@@ -1789,20 +1819,29 @@ static void mirror_login_on_setup_ui(NSMutableURLRequest* req) {
   }
   NSString* locale = [[NSLocale currentLocale] localeIdentifier];
   if (locale.length > 0) [req setValue:locale forHTTPHeaderField:@"X-Apple-I-Locale"];
-  NSData* sig = req.HTTPBody.length > 0 ? fetch_nac_relay_sig(req.HTTPBody) : nil;
-  if (sig.length > 0) {
-    [req setValue:[sig base64EncodedStringWithOptions:0] forHTTPHeaderField:@"X-MMe-Nas-Qualify"];
+
+  if (minimal) {
+    for (NSString* k in @[@"X-Apple-GS-Token", @"X-Apple-ADSID", @"X-Apple-MD", @"X-Apple-MD-M"]) {
+      [req setValue:nil forHTTPHeaderField:k];
+    }
+    NSString* build = client_info_build(ci);
+    if (build.length > 0) {
+      [req setValue:[NSString stringWithFormat:@"iOS iPhone %@ iPhone Setup Assistant", build]
+          forHTTPHeaderField:@"User-Agent"];
+    }
+    if (!accepting) {
+      [req setValue:@"application/x-buddyml" forHTTPHeaderField:@"Accept"];
+      [req setValue:@"text/plist" forHTTPHeaderField:@"Content-Type"];
+    }
   }
-  bool drop_gs = attempt % 3 != 1;
-  if (drop_gs) [req setValue:nil forHTTPHeaderField:@"X-Apple-GS-Token"];
-  logf("SetupUI mirror login attempt=%u nac=%lu gsToken=%s", attempt,
-       static_cast<unsigned long>(sig.length), drop_gs ? "dropped" : "kept");
+  logf("SetupUI as Settings attempt=%u form=%s accepting=%d ci=%d", attempt,
+       minimal ? "minimal" : "stock", accepting ? 1 : 0, ci != nil ? 1 : 0);
 }
 
 static void (*orig_rui_load_req_main)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_rui_load_req_main(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
-  mirror_login_on_setup_ui(req);
+  address_setup_ui_as_settings(req);
   install_setup_ui_trace(req);
   if (orig_rui_load_req_main) orig_rui_load_req_main(self, _cmd, req);
 }
