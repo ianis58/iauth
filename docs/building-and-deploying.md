@@ -31,7 +31,7 @@ Third-party sources are fetched and verified automatically by `./fetch_deps.sh` 
 
 To force a clean rebuild of cached dependencies, remove `build/deps/`.
 
-## Building the `.deb` (`./build.sh`)
+## Building the `.deb` Packages (`./build.sh`)
 
 ```sh
 ./build.sh
@@ -41,12 +41,16 @@ What `./build.sh` does:
 1. Reads `Version:` from `DEBIAN/control` (single source of truth, passed as `-DIDROID_PKG_VERSION`).
 2. Calls `./build_deps.sh` if static libraries are not yet cached.
 3. Compiles and ad-hoc signs (`codesign -f -s -`):
-   - `idroid-anisetted`, `TweakInject.dylib`, `AuthCompat.dylib`, `idroid-auth-selftest` (with `selftest.entitlements`) as `arm64e`
+   - `idroid-anisetted`, `AuthCompat.dylib`, `idroid-auth-selftest` (with `selftest.entitlements`) as `arm64e`
    - `idroid-nacd` as pure `arm64` non-PAC
    - `idroid-fairplayd` as pure `arm64` non-PAC (no JIT; offline FairPlay decrypt)
-   - `AppleAuthImporter.app` as `arm64e` UIKit, installed at `/var/jb/Applications/`
-4. Copies static plists from `pkg/var/` and validates them with `plutil -lint`.
-5. Packs `out/dev.idroid.ext.appleauth_<Version>_iphoneos-arm64.deb`.
+   - `AppleAuthImporter.app` as `arm64e` UIKit, installed at `<jbroot>/Applications/`
+4. Copies static plists from `pkg/var/jb/` and validates them with `plutil -lint`. The result is `out/payload/`, laid out from the bootstrap's root.
+5. Packs it twice, setting `Architecture:` and the paths in the LaunchDaemon plists:
+   - `out/dev.idroid.ext.appleauth_<Version>_iphoneos-arm64.deb` with the files under `/var/jb` (rootless)
+   - `out/dev.idroid.ext.appleauth_<Version>_iphoneos-arm64e.deb` with the files at `/` (RootHide)
+
+The package architecture names the bootstrap, not the CPU type of the binaries. See [Bootstraps](architecture.md#bootstraps).
 
 ## Deploying to an Android Device (`./deploy.sh`)
 
@@ -61,40 +65,42 @@ ANDROID_SERIAL=<device-serial> ./deploy.sh
 ANDROID_SERIAL=<device-serial> ./deploy.sh --no-launch
 ```
 
-`./deploy.sh` pushes the `.deb` to `/data/local/tmp/appleauth.deb`, stops running `dev.idroid.panel` and guest daemons, installs the package offline via `libikernel.so --sileo /var/jb/usr/bin/dpkg --no-triggers -i` (skipping offline `uicache` triggers so the `.wake` FIFO does not block while iDroid is stopped; iDroid re-syncs `/var/jb/Applications/*.app` automatically on boot), verifies `dpkg -s dev.idroid.ext.appleauth`, cleans up temporary files, and relaunches `dev.idroid.panel`.
+`./deploy.sh` finds the bootstrap in the guest, pushes the `.deb` for it to `/data/local/tmp/appleauth.deb`, stops running `dev.idroid.panel` and guest daemons, installs the package offline via `libikernel.so --packages <jbroot>/usr/bin/dpkg --no-triggers -i` (skipping offline `uicache` triggers so the `.wake` FIFO does not block while iDroid is stopped; iDroid re-syncs `<jbroot>/Applications/*.app` automatically on boot), verifies `dpkg -s dev.idroid.ext.appleauth`, cleans up temporary files, and relaunches `dev.idroid.panel`.
 
-Alternatively, copy the `.deb` into the device and install it through Sileo or `dpkg -i` inside booted iOS, then reboot iDroid.
+ElleKit has to be installed already, because `dpkg` does not download dependencies. Up to iDroid `0.12.0` the switch was `--sileo`; the script checks which one the kernel has.
 
-## Automated Release & Sileo Repository Publishing (GitHub Actions)
+Alternatively, copy the `.deb` into the device and install it through Irisin or `dpkg -i` inside booted iOS, then reboot iDroid.
 
-Building `.deb` packages, publishing GitHub Releases, and updating the Sileo APT repository (`https://iauth.cc/`) are fully automated via two workflows:
+## Automated Release & APT Repository Publishing (GitHub Actions)
 
-- **`.github/workflows/release.yml`** (`macos-latest`):
+Building `.deb` packages, publishing GitHub Releases, and updating the APT repository (`https://iauth.cc/`, for Irisin and Sileo) are fully automated via two workflows:
+
+- **`.github/workflows/release.yml`** (`macos-15`):
   1. Triggered automatically on pushing a `v*` tag (e.g. `git tag v0.4.4 && git push origin v0.4.4`) or manually via **Actions → Build & Release → Run workflow** (with an optional build-only dry-run mode).
-  2. Verifies the tag matches `Version:` in `DEBIAN/control`, caches compiled `deps/` + `build/deps/`, runs `./build.sh`, checks `arm64` (`idroid-nacd`, `idroid-fairplayd`) vs `arm64e` (`idroid-anisetted`, `TweakInject.dylib`, `AuthCompat.dylib`, `idroid-auth-selftest`, `AppleAuthImporter.app`) architectures, and creates/updates the GitHub Release with the `.deb` asset.
-  3. Automatically invokes `.github/workflows/sileo-repo.yml` to republish the Sileo repository to GitHub Pages.
+  2. Verifies the tag matches `Version:` in `DEBIAN/control`, caches compiled `deps/` + `build/deps/`, runs `./build.sh`, checks `arm64` (`idroid-nacd`, `idroid-fairplayd`) vs `arm64e` (`idroid-anisetted`, `AuthCompat.dylib`, `idroid-auth-selftest`, `AppleAuthImporter.app`) architectures and the paths in both packages, and creates/updates the GitHub Release with both `.deb` assets.
+  3. Automatically invokes `.github/workflows/sileo-repo.yml` to republish the repository to GitHub Pages.
 - **`.github/workflows/sileo-repo.yml`** (`ubuntu-latest`):
-  - Downloads all `.deb` release assets, runs `scripts/build_sileo_repo.py` to generate `Packages`, `Packages.{gz,bz2,xz}`, `Release`, and Sileo Native Depictions (`repo/depiction/*.json`), renders the website from `site/`, and deploys to `https://iauth.cc/`.
+  - Downloads all `.deb` release assets, runs `scripts/build_sileo_repo.py` to generate `Packages`, `Packages.{gz,bz2,xz}`, `Release`, and native depictions (`repo/depiction/*.json`), renders the website from `site/`, and deploys to `https://iauth.cc/`.
 
 Typical release flow:
 1. Bump `Version:` in `DEBIAN/control`, commit, and push to `main`.
 2. Tag and push: `git tag v<Version> && git push origin v<Version>` (or trigger **Build & Release** manually in GitHub Actions).
 
-To test Sileo repository generation locally against built packages:
+To test repository generation locally against built packages:
 
 ```sh
 python3 scripts/build_sileo_repo.py \
   --debs-dir out \
-  --out-dir out/sileo-repo \
+  --out-dir out/repo \
   --static-dir repo \
   --site-dir site
-python3 -m http.server -d out/sileo-repo   # then open http://localhost:8000/
+python3 -m http.server -d out/repo   # then open http://localhost:8000/
 python3 -m unittest discover -s tests      # links, anchors, translations, structured data
 ```
 
 ### Website (`site/`)
 
-`scripts/build_site.py` (standard library only) turns `site/` into the pages of `https://iauth.cc/`, with the version, size and SHA-256 of the newest `.deb` filled in:
+`scripts/build_site.py` (standard library only) turns `site/` into the pages of `https://iauth.cc/`, with the version, sizes and SHA-256 values of the newest `.deb` packages filled in:
 
 - `site/pages/en/*.html` and `site/pages/zh/*.html` hold one page each: `title`, `description`, `heading`, `nav`, `lede` and `updated`, a `---` line, then the HTML. Change both languages together and set `updated`, which becomes `lastmod` in the sitemap; the tests fail if the sections of the two differ.
 - `site/site.json` has the interface strings and the order of the guides. A new guide is a file in each language plus its name there.
