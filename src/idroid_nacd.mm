@@ -13,6 +13,7 @@
 // under <bootstrap>/var/db/idroid-auth/AppleAccount_26A434.
 
 #include "daemon_setup.h"
+#include "mac_identity.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -366,9 +367,9 @@ class IosUrlSessionHttpClient final : public http::Client {
 // --- Synthetic per-device hardware identity for macOS 27 AppleAccount NAC ---
 
 struct SyntheticIdentity {
-  std::string os_version = "26A434";
+  std::string os_version = IDROID_MAC_OS_BUILD;
   uint32_t os_revision = 199506u;
-  std::string hw_model = "Mac14,2";
+  std::string hw_model = IDROID_MAC_MODEL;
   std::string platform_uuid;
   std::string boot_uuid;
   std::string serial_number;

@@ -87,6 +87,7 @@ iauth/
 │   ├── idroid_importer.m         # UIKit iAuth import app (arm64e)
 │   ├── function_hooks.mm         # C function hooks via ElleKit (Keychain & FairPlay guard)
 │   ├── jbroot.h                  # Finds the bootstrap root (RootHide / rootless)
+│   ├── mac_identity.h            # The Mac presented to Apple (headers and NAC signature)
 │   ├── daemon_setup.h            # Directories and stderr log of the daemons
 │   ├── auth_compat.mm            # AuthKit / AA / CDP / MAD / AMS / Store ObjC compatibility tweak
 │   └── selftest.m                # On-device smoke-test binary

@@ -1356,6 +1356,31 @@ static void hook_aida_signin_svc(id self, SEL _cmd, id service, id ctx, id comp)
   if (orig_aida_signin_svc) orig_aida_signin_svc(self, _cmd, service, ctx, wrap);
 }
 
+// After a failed iCloud sign-in the Settings sheet only gets the list of results. It then waits for
+// an age-range lookup before it looks at them, and stays on "Signing in...". Close the sign-in the
+// way its own Cancel does; the alert with the reason has been shown and dismissed by now.
+static void (*orig_aaui_signin_results)(id, SEL, id, id) = nullptr;
+static void hook_aaui_signin_results(id self, SEL _cmd, id controller, id results) {
+  id cloud = [results isKindOfClass:[NSDictionary class]]
+      ? [(NSDictionary*)results objectForKey:@"com.apple.AppleID.Service.Cloud"] : nil;
+  SEL errorSel = sel_registerName("error");
+  bool failed = [cloud respondsToSelector:errorSel] &&
+                ((id (*)(id, SEL))objc_msgSend)(cloud, errorSel) != nil;
+  SEL delegateSel = sel_registerName("delegate");
+  id delegate = [self respondsToSelector:delegateSel]
+      ? ((id (*)(id, SEL))objc_msgSend)(self, delegateSel) : nil;
+  SEL cancelSel = sel_registerName("signInControllerDidCancel:");
+  // A delegate with the older callback closes the sign-in itself.
+  bool closesItself =
+      [delegate respondsToSelector:sel_registerName("signInController:didCompleteWithSuccess:error:")];
+  if (!failed || closesItself || ![delegate respondsToSelector:cancelSel]) {
+    if (orig_aaui_signin_results) orig_aaui_signin_results(self, _cmd, controller, results);
+    return;
+  }
+  logf("AAUISignIn iCloud failed, closing the sign-in");
+  ((void (*)(id, SEL, id))objc_msgSend)(delegate, cancelSel, self);
+}
+
 // iDroid has no backupd (MobileBackup) or SEP Find My Activation Lock hardware:
 // - _completedRestoreFromiCloud: otherwise returns NO -> AAError -12 ("restoring from iCloud")
 // - AAUIDeviceLocatorService otherwise reports unknown state (4) -> AAError -11 ("FMiP unknown")
@@ -2029,6 +2054,40 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
   });
 }
 
+// A refused iCloud login carries Apple's explanation (Header, Body) for the user, but iOS only
+// looks up its own text for the error code and shows the bare code when it has none. Put the
+// explanation where the alerts look. It is only shown, never logged: it may name the account.
+static void show_apple_login_error(id response, id body) {
+  if (![body isKindOfClass:[NSDictionary class]]) return;
+  auto text = [body](NSString* key) -> NSString* {
+    id v = [(NSDictionary*)body objectForKey:key];
+    return [v isKindOfClass:[NSString class]] ? (NSString*)v : @"";
+  };
+  NSString* code = text(@"localizedError");
+  NSCharacterSet* notCode = [[NSCharacterSet characterSetWithCharactersInString:
+      @"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"] invertedSet];
+  bool plainCode = code.length > 0 && code.length <= 80 &&
+                   [code rangeOfCharacterFromSet:notCode].location == NSNotFound;
+  logf("iCloud login refused code=%s header=%lu body=%lu", plainCode ? code.UTF8String : "other",
+       static_cast<unsigned long>(text(@"Header").length),
+       static_cast<unsigned long>(text(@"Body").length));
+  if ([code isEqualToString:@"MOBILEME_TERMS_OF_SERVICE_UPDATE"]) return;
+
+  NSMutableArray<NSString*>* lines = [NSMutableArray array];
+  for (NSString* line in @[text(@"Header"), text(@"Body"), plainCode ? code : @""]) {
+    if (line.length > 0 && ![lines containsObject:line]) [lines addObject:line];
+  }
+  SEL getSel = sel_registerName("error");
+  SEL setSel = sel_registerName("setError:");
+  if (lines.count < 2 || ![response respondsToSelector:getSel] || ![response respondsToSelector:setSel]) return;
+  NSError* err = ((id (*)(id, SEL))objc_msgSend)(response, getSel);
+  if (![err isKindOfClass:[NSError class]]) return;
+  NSMutableDictionary* info = [NSMutableDictionary dictionaryWithDictionary:err.userInfo ?: @{}];
+  info[NSLocalizedDescriptionKey] = [lines componentsJoinedByString:@"\n\n"];
+  ((void (*)(id, SEL, id))objc_msgSend)(response, setSel,
+      [NSError errorWithDomain:err.domain code:err.code userInfo:info]);
+}
+
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 static aa_resp_init_fn_t orig_aa_resp_init_media = nullptr;
@@ -2065,6 +2124,7 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
       if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if (httpSt == 409 && [path isEqualToString:@"/setup/signin/v2/login"]) show_apple_login_error(ret, pl);
     }
     logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
@@ -6013,6 +6073,7 @@ void install_all_hooks() {
     }
     if (g_is_preferences) {
       added += hook_method("AAUIGenericTermsRemoteUI", "presentFromViewController:modal:", false, (IMP)hook_aaui_terms_present, (IMP*)&orig_aaui_terms_present);
+      added += hook_method("AAUISignInController", "serviceSignInController:didCompleteWithOperationsResults:", false, (IMP)hook_aaui_signin_results, (IMP*)&orig_aaui_signin_results);
       added += hook_method("IDSSignInController", "signInTimeout", false, (IMP)hook_ids_signin_timeout, (IMP*)&orig_ids_signin_timeout);
       added += hook_method("IDSSignInController", "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", false, (IMP)hook_ids_signin_cred, (IMP*)&orig_ids_signin_cred);
       added += hook_method("IDSSignInController", "signInUsername:onService:waitUntilRegistered:withCompletion:", false, (IMP)hook_ids_signin_user, (IMP*)&orig_ids_signin_user);

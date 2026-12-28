@@ -26,6 +26,7 @@
 | `src/idroid_importer.m` | Standalone UIKit **iAuth** app (`Applications/AppleAuthImporter.app`): in-process local file browser → `idroid-fairplayd` import, status, erase. |
 | `src/function_hooks.mm` (~200 LOC) | C function hooks inside `AuthCompat.dylib`, installed with ElleKit's `MSHookFunction` (Keychain `akpu->cku`, FairPlay Mach/XPC short-circuit). |
 | `src/terms_sheet.mm` (~300 LOC) | Settings sheet that shows Apple's Mac iCloud Terms page and asks the user to agree. UIKit/WebKit classes are looked up at run time only. |
+| `src/mac_identity.h` | The one Mac model and macOS build that `idroid-anisetted` and `idroid-nacd` present to Apple. |
 | `src/jbroot.h`, `src/daemon_setup.h` | Bootstrap root lookup (RootHide / rootless); the directories and stderr log a daemon prepares at start. |
 | `src/selftest.m` (~70 LOC) | On-device smoke test for `:6969` endpoints, `:6968` status, & `AKAnisetteProvisioningController`. |
 | `pkg/var/jb/...` | LaunchDaemon plists (`anisetted`, `nacd`, `fairplayd`), `AuthCompat.plist` allowlist, and the `AppleAuthImporter.app` bundle (`Info.plist`, icons, PkgInfo). |

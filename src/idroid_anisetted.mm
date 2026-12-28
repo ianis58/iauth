@@ -5,6 +5,7 @@
 // MbedTLS 3.6.2 and uses native NSURLSession for HTTPS transport to Apple.
 
 #include "daemon_setup.h"
+#include "mac_identity.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -66,7 +67,8 @@ constexpr const char* kProfileFilename = "adi.pb";
 constexpr int kIdentitySchemaVersion = 2;
 
 constexpr const char* kClientInfoGsa =
-    "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+    "<" IDROID_MAC_MODEL "> <Mac OS X;" IDROID_MAC_OS_VERSION ";" IDROID_MAC_OS_BUILD "> "
+    "<com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 // Apple's GrandSlam provisioning + GsService2 init reject fresh Mac identities that lack coherent
 // Xcode app headers and a Mac serial since Dec 2026 (SRP -29004 "environment mismatch", hsc=433).
 // See Derrors/iphone-control#466.
@@ -1642,6 +1644,14 @@ class AuthState {
           logf("INIT   loaded v%d identity device_id=%s serial=%s routing=%s",
                kIdentitySchemaVersion, device_id_.c_str(), serial_number_.c_str(),
                routing_info_.empty() ? "(none)" : routing_info_.c_str());
+          // Apple ties a GSA profile to the Mac that asked for it: get a new one when that changes.
+          NSString* mac = j[@"mac_client_info"];
+          if (![mac isKindOfClass:[NSString class]] || strcmp([mac UTF8String], kClientInfoGsa) != 0) {
+            logf("INIT   Mac description changed; GSA profile will be provisioned again");
+            unlink(gsa_profile_path().c_str());
+            routing_info_.clear();
+            save_identity_locked();
+          }
           return;
         }
         logf("INIT   upgrading legacy identity to schema v%d (clearing old ADI profiles)",
@@ -1674,6 +1684,7 @@ class AuthState {
       @"local_user_hash": [NSString stringWithUTF8String:local_user_hash_.c_str()],
       @"store_guid": [NSString stringWithUTF8String:store_guid_.c_str()],
       @"routing_info": [NSString stringWithUTF8String:routing_info_.c_str()],
+      @"mac_client_info": [NSString stringWithUTF8String:kClientInfoGsa],
     };
     NSData* d = [NSJSONSerialization dataWithJSONObject:j options:NSJSONWritingPrettyPrinted error:nil];
     if (d) write_file_atomic(identity_path(), d.bytes, d.length);
