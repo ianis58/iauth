@@ -2431,6 +2431,30 @@ static NSString* join_key_names(NSDictionary* d) {
 static NSString* const kMacStoreUA =
     @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
 
+// The pages where an account is set up for the store ("Review" on an account never used there).
+static bool is_store_account_wizard(NSURL* url) {
+  NSString* host = url.host.lowercaseString;
+  if (![host isEqualToString:@"buy.itunes.apple.com"] && ![host hasSuffix:@"-buy.itunes.apple.com"]) {
+    return false;
+  }
+  NSString* page = url.path.lastPathComponent;
+  return [page isEqualToString:@"convertWizard"] || [page isEqualToString:@"signupWizard"];
+}
+
+// A storefront reads "<country>[-<language>],<platform>". Returns it for the iPhone App Store (29)
+// when it names the Mac's (13), the iPad's (32) or Configurator's (34), else nil.
+static NSString* iphone_storefront(NSString* sf) {
+  NSRange comma = [sf rangeOfString:@"," options:NSBackwardsSearch];
+  if (sf.length == 0 || comma.location == NSNotFound) return nil;
+  NSUInteger start = NSMaxRange(comma);
+  NSUInteger end = start;
+  while (end < sf.length && [sf characterAtIndex:end] >= '0' && [sf characterAtIndex:end] <= '9') end++;
+  NSRange digits = NSMakeRange(start, end - start);
+  NSString* platform = [sf substringWithRange:digits];
+  if (![@[ @"13", @"32", @"34" ] containsObject:platform]) return nil;
+  return [sf stringByReplacingCharactersInRange:digits withString:@"29"];
+}
+
 static id rewrite_store_request(id req) {
   if (!g_is_store_proc || !req || ![req isKindOfClass:[NSURLRequest class]]) return req;
   NSURLRequest* urlReq = (NSURLRequest*)req;
@@ -2439,6 +2463,20 @@ static id rewrite_store_request(id req) {
   NSString* host = url.host;
   NSString* path = url.path;
   if (!url || !method || !host || !path) return req;
+
+  // 0) Account setup pages: the store sign-in goes out as a Mac, so Apple can hand back the Mac
+  //    storefront. The App Store cannot open the Mac's page; ask for the iPhone's.
+  if (is_store_account_wizard(url)) {
+    NSString* sf = [urlReq valueForHTTPHeaderField:@"X-Apple-Store-Front"];
+    NSString* fixed = iphone_storefront(sf);
+    logf("store account setup %s storefront=%s%s", path.lastPathComponent.UTF8String ?: "?",
+         sf.UTF8String ?: "none", fixed ? " -> iPhone" : "");
+    if (!fixed) return req;
+    NSMutableURLRequest* mreq = [urlReq mutableCopy];
+    if (!mreq) return req;
+    [mreq setValue:fixed forHTTPHeaderField:@"X-Apple-Store-Front"];
+    return mreq;
+  }
   if ([method caseInsensitiveCompare:@"POST"] != NSOrderedSame) return req;
 
   // 1) buyProduct on *-buy.itunes.apple.com:
@@ -4866,6 +4904,31 @@ static id hook_ams_get_sec_tok(id self, SEL _cmd, id acct) {
   return tok;
 }
 
+// What Apple answered when AMS turned a store account setup page into an error. Key names, codes,
+// Apple's own message, and the host and path of the page it names; no other values.
+static void log_store_setup_error(NSError* e) {
+  NSDictionary* ui = e.userInfo;
+  id payload = ui[@"AMSServerPayload"];
+  NSDictionary* pd = [payload isKindOfClass:[NSDictionary class]] ? (NSDictionary*)payload : nil;
+  id failure = pd[@"failureType"];
+  id message = pd[@"customerMessage"];
+  NSString* text = [message isKindOfClass:[NSString class]] ? (NSString*)message : nil;
+  if ([text containsString:@"@"]) text = @"(hidden: names an address)";
+  id action = pd[@"action"];
+  id link = [action isKindOfClass:[NSDictionary class]] ? ((NSDictionary*)action)[@"url"] : nil;
+  NSURL* page = [link isKindOfClass:[NSString class]] ? [NSURL URLWithString:(NSString*)link] : nil;
+  NSError* under = [ui[NSUnderlyingErrorKey] isKindOfClass:[NSError class]] ? ui[NSUnderlyingErrorKey] : nil;
+  logf("store account setup error %s:%ld ukeys=[%s] pkeys=[%s] fail=%s msg=%s akeys=[%s] page=%s%s under=%s:%ld",
+       e.domain.UTF8String ?: "?", static_cast<long>(e.code),
+       ui ? join_key_names(ui).UTF8String : "none",
+       pd ? join_key_names(pd).UTF8String : "none",
+       failure ? [failure description].UTF8String : "none",
+       text.UTF8String ?: "none",
+       [action isKindOfClass:[NSDictionary class]] ? join_key_names((NSDictionary*)action).UTF8String : "none",
+       page.host.UTF8String ?: "none", page.path.UTF8String ?: "",
+       under ? under.domain.UTF8String : "none", under ? static_cast<long>(under.code) : 0L);
+}
+
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id) = nullptr;
 static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
                              id activity, id h1, id h2) {
@@ -4922,7 +4985,9 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
     NSString* hostCopy = [host copy];
     NSString* pathCopy = [path copy];
     NSData* cfgAuthCopy = [cfgAuthBody copy];
+    bool isWizard = is_store_account_wizard(u);
     void (^wrapped)(id, id) = ^(id result, id error) {
+      if (isWizard && [error isKindOfClass:[NSError class]]) log_store_setup_error((NSError*)error);
       if (g_is_appstored && result) {
         id taskObj = [result respondsToSelector:sel_registerName("task")]
             ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("task")) : nil;
