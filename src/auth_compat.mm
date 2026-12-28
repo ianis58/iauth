@@ -7,6 +7,7 @@
 
 #include "function_hooks.h"
 #include "jbroot.h"
+#include "terms_sheet.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -173,6 +174,7 @@ bool hook_method(const char* cls_name, const char* sel_name, bool is_class_metho
 typedef id (*objc_alloc_fn_t)(id, SEL) __attribute__((ns_returns_retained));
 typedef id (*objc_init_fn_t)(__attribute__((ns_consumed)) id, SEL) __attribute__((ns_returns_retained));
 typedef id (*objc_init1_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
+typedef id (*objc_init2_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id) __attribute__((ns_returns_retained));
 
 // --- Plain POSIX HTTP client to 127.0.0.1:<port> ---
 
@@ -1779,10 +1781,186 @@ static id hook_aa_login_delegates_url_req(id self, SEL _cmd) {
   return align_aa_token_exchange_req(reqObj, "AALoginDelegatesReq");
 }
 
+// iCloud Terms & Conditions, the way a Mac handles them.
+//
+// Sign-in presents a Mac to Apple, but when the login answers MOBILEME_TERMS_OF_SERVICE_UPDATE
+// Settings asks for the iPhone page (/setup/iosbuddy/ui/genericTermsUI), which refuses that
+// identity with 401 and leaves Settings on "Signing in...". A Mac loads /setup/update_account_ui
+// instead, and records the agreement by repeating the login with a termsAccepted=true cookie.
+// (Protocol as used by OpenBubbles; written from its behaviour, no code taken.)
+//
+// The page is always shown, and the cookie is only sent after the user agreed to it: for that
+// account, in this process, and for a few minutes.
+constexpr int64_t kTermsAgreementTtlMs = 5 * 60 * 1000LL;
+static pthread_mutex_t g_terms_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSString* g_terms_agreed_user = nil;  // never logged
+static int64_t g_terms_agreed_until_ms = 0;
+
+static NSString* basic_auth_user(NSURLRequest* req) {
+  NSString* auth = [req valueForHTTPHeaderField:@"Authorization"];
+  if (![auth hasPrefix:@"Basic "]) return nil;
+  NSData* raw = [[NSData alloc] initWithBase64EncodedString:[auth substringFromIndex:6]
+                                                    options:NSDataBase64DecodingIgnoreUnknownCharacters];
+  NSString* pair = raw ? [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] : nil;
+  NSRange colon = [pair rangeOfString:@":"];
+  if (!pair || colon.location == NSNotFound || colon.location == 0) return nil;
+  return [pair substringToIndex:colon.location].lowercaseString;
+}
+
+static void set_terms_agreement(NSString* user) {
+  pthread_mutex_lock(&g_terms_mu);
+  g_terms_agreed_user = [user copy];
+  g_terms_agreed_until_ms = user ? monotonic_ms() + kTermsAgreementTtlMs : 0;
+  pthread_mutex_unlock(&g_terms_mu);
+}
+
+static bool has_terms_agreement(NSString* user) {
+  pthread_mutex_lock(&g_terms_mu);
+  bool ok = user.length > 0 && [g_terms_agreed_user isEqualToString:user] &&
+            monotonic_ms() < g_terms_agreed_until_ms;
+  pthread_mutex_unlock(&g_terms_mu);
+  return ok;
+}
+
+static void log_terms(const char* message) { logf("Terms %s", message); }
+
+static NSString* const kTermsUserAgent =
+    @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+
+// "<model> <os> <akd bundle>" -> same Mac, speaking as its Apple Account settings.
+static NSString* terms_client_info(NSString* gsaClientInfo) {
+  if (![gsaClientInfo isKindOfClass:[NSString class]] ||
+      [gsaClientInfo rangeOfString:@"<Mac"].location == NSNotFound) {
+    return nil;
+  }
+  NSRange last = [gsaClientInfo rangeOfString:@"<" options:NSBackwardsSearch];
+  return [[gsaClientInfo substringToIndex:last.location]
+      stringByAppendingString:
+          @"<com.apple.AppleAccount/1.0 (com.apple.systempreferences.AppleIDSettings/1)>"];
+}
+
+// Starts from Settings' own Terms request: it carries the account's sign-in credential, family
+// token, language and country. Only the page and the client it speaks as change.
+static NSMutableURLRequest* mac_terms_request(id account, NSDictionary* anisette) {
+  Class cls = NSClassFromString(@"AAGenericTermsUIRequest");
+  SEL initSel = sel_registerName("initWithAccount:termsEntries:");
+  SEL preferSel = sel_registerName("setPreferPassword:");
+  SEL reqSel = sel_registerName("urlRequest");
+  NSString* ci = terms_client_info(anisette[@"X-Idroid-GSA-Client-Info"]);
+  if (!account || !ci || ![cls instancesRespondToSelector:initSel] ||
+      ![cls instancesRespondToSelector:reqSel]) {
+    return nil;
+  }
+  id builder = reinterpret_cast<objc_init2_fn_t>(objc_msgSend)(
+      [cls alloc], initSel, account, [NSSet setWithObject:@"iCloud"]);
+  if ([builder respondsToSelector:preferSel]) {
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(builder, preferSel, YES);
+  }
+  id built = ((id (*)(id, SEL))objc_msgSend)(builder, reqSel);
+  if (![built isKindOfClass:[NSURLRequest class]]) return nil;
+  NSMutableURLRequest* req = [(NSURLRequest*)built mutableCopy];
+  if (!url_is_icloud_host(req.URL.absoluteString)) return nil;
+
+  NSURLComponents* url = [NSURLComponents componentsWithURL:req.URL resolvingAgainstBaseURL:NO];
+  url.path = @"/setup/update_account_ui";
+  url.query = nil;
+  req.URL = url.URL;
+  req.HTTPMethod = @"POST";
+  req.HTTPBody = [NSPropertyListSerialization dataWithPropertyList:@{}
+                                                            format:NSPropertyListXMLFormat_v1_0
+                                                           options:0
+                                                             error:nil];
+  align_webview_request(req);
+  for (NSString* k in @[@"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone"]) {
+    if ([anisette[k] isKindOfClass:[NSString class]]) [req setValue:anisette[k] forHTTPHeaderField:k];
+  }
+  NSDictionary<NSString*, NSString*>* fixed = @{
+    @"X-MMe-Client-Info": ci,
+    @"X-Apple-I-Current-Application": @"com.apple.systempreferences.AppleIDSettings",
+    @"X-Apple-I-Current-Application-Version": @"1",
+    @"X-Apple-I-Device-Type": @"1",
+    @"User-Agent": kTermsUserAgent,
+    @"Accept": @"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    @"Content-Type": @"text/plist",
+    @"Origin": @"null",
+    @"Sec-Fetch-Dest": @"document",
+    @"Sec-Fetch-Mode": @"navigate",
+    @"Sec-Fetch-Site": @"cross-site",
+  };
+  for (NSString* k in fixed) [req setValue:fixed[k] forHTTPHeaderField:k];
+  return req;
+}
+
+static NSData* dd_sync_http(NSURLRequest* req, long* outStatus, NSString* __autoreleasing* outLoc);
+
+static void finish_terms_ui(id termsUI, bool agreed) {
+  SEL delegateSel = sel_registerName("delegate");
+  id delegate = [termsUI respondsToSelector:delegateSel]
+      ? ((id (*)(id, SEL))objc_msgSend)(termsUI, delegateSel) : nil;
+  SEL withInfo = sel_registerName("genericTermsRemoteUI:didFinishWithSuccess:serverInfo:");
+  SEL plain = sel_registerName("genericTermsRemoteUI:didFinishWithSuccess:");
+  if ([delegate respondsToSelector:withInfo]) {
+    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(delegate, withInfo, termsUI, agreed ? YES : NO, nil);
+  } else if ([delegate respondsToSelector:plain]) {
+    ((void (*)(id, SEL, id, BOOL))objc_msgSend)(delegate, plain, termsUI, agreed ? YES : NO);
+  } else {
+    logf("Terms no delegate to continue the sign-in");
+  }
+}
+
+static void (*orig_aaui_terms_present)(id, SEL, id, BOOL) = nullptr;
+static void hook_aaui_terms_present(id self, SEL _cmd, id host, BOOL modal) {
+  SEL accountSel = sel_registerName("account");
+  id account = [self respondsToSelector:accountSel]
+      ? ((id (*)(id, SEL))objc_msgSend)(self, accountSel) : nil;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    @autoreleasepool {
+      NSDictionary* anisette = fetch_anisette_json(false);
+      NSMutableURLRequest* req = mac_terms_request(account, anisette);
+      NSString* user = basic_auth_user(req);
+      if (user.length == 0) {
+        logf("Terms request not built (account=%d req=%d), using the iPhone page",
+             account ? 1 : 0, req ? 1 : 0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (orig_aaui_terms_present) orig_aaui_terms_present(self, _cmd, host, modal);
+        });
+        return;
+      }
+      long status = 0;
+      NSData* page = dd_sync_http(req, &status, nil);
+      logf("Terms POST %s http=%ld bytes=%lu hkeys=[%s]", req.URL.path.UTF8String ?: "/", status,
+           static_cast<unsigned long>(page.length),
+           join_key_names(req.allHTTPHeaderFields).UTF8String ?: "none");
+
+      NSMutableDictionary<NSString*, NSString*>* pageHeaders = [NSMutableDictionary dictionary];
+      for (NSString* k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+                            @"X-Apple-I-SRL-NO", @"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone",
+                            @"X-Mme-Device-Id", @"X-MMe-Client-Info"]) {
+        NSString* v = [req valueForHTTPHeaderField:k];
+        if (v.length > 0) pageHeaders[k] = v;
+      }
+      idroid_show_terms_sheet(host, status == 200 ? page : nil, req.URL, kTermsUserAgent, pageHeaders,
+                              log_terms, ^(BOOL agreed) {
+        set_terms_agreement(agreed ? user : nil);
+        finish_terms_ui(self, agreed);
+      });
+    }
+  });
+}
+
 static id (*orig_aa_login_acct_url_req)(id, SEL) = nullptr;
 static id hook_aa_login_acct_url_req(id self, SEL _cmd) {
   id reqObj = orig_aa_login_acct_url_req ? orig_aa_login_acct_url_req(self, _cmd) : nil;
-  return align_aa_token_exchange_req(reqObj, "AALoginAccountReq");
+  reqObj = align_aa_token_exchange_req(reqObj, "AALoginAccountReq");
+  if (g_is_preferences && [reqObj isKindOfClass:[NSURLRequest class]] &&
+      has_terms_agreement(basic_auth_user((NSURLRequest*)reqObj))) {
+    NSMutableURLRequest* mreq = [(NSURLRequest*)reqObj mutableCopy];
+    mreq.HTTPShouldHandleCookies = NO;  // or stored cookies would replace this one
+    [mreq setValue:@"termsAccepted=true" forHTTPHeaderField:@"Cookie"];
+    logf("Terms agreement sent with the login");
+    return mreq;
+  }
+  return reqObj;
 }
 
 static void (*orig_aa_ctx_appleid_hdrs)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary*)) = nullptr;
@@ -1876,6 +2054,10 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
                            [hr valueForHTTPHeaderField:@"X-MMe-Nas-Error"] ?: @"none";
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
+    if (g_is_preferences && [path isEqualToString:@"/setup/signin/v2/login"] &&
+        ((httpSt >= 200 && httpSt < 300) || httpSt == 409)) {
+      set_terms_agreement(nil);  // answered: a later login must ask again
+    }
     NSString* bkeys = @"none";
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
@@ -5830,6 +6012,7 @@ void install_all_hooks() {
       added += hook_method("AAUISignOutController", "_dataclassOptions", false, (IMP)hook_aaui_so_dataclass_opts, (IMP*)&orig_aaui_so_dataclass_opts);
     }
     if (g_is_preferences) {
+      added += hook_method("AAUIGenericTermsRemoteUI", "presentFromViewController:modal:", false, (IMP)hook_aaui_terms_present, (IMP*)&orig_aaui_terms_present);
       added += hook_method("IDSSignInController", "signInTimeout", false, (IMP)hook_ids_signin_timeout, (IMP*)&orig_ids_signin_timeout);
       added += hook_method("IDSSignInController", "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", false, (IMP)hook_ids_signin_cred, (IMP*)&orig_ids_signin_cred);
       added += hook_method("IDSSignInController", "signInUsername:onService:waitUntilRegistered:withCompletion:", false, (IMP)hook_ids_signin_user, (IMP*)&orig_ids_signin_user);

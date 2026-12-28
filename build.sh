@@ -81,6 +81,7 @@ xcrun -sdk iphoneos clang++ \
   -framework Foundation -framework Security \
   "$DIR/src/auth_compat.mm" \
   "$DIR/src/function_hooks.mm" \
+  "$DIR/src/terms_sheet.mm" \
   -o "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib"
 codesign -f -s - "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib"
 
