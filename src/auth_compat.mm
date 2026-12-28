@@ -5,6 +5,9 @@
 // tweak for iDroid. Talks to local idroid-anisetted (127.0.0.1:6969) over plain
 // POSIX sockets so NSURLSession hooks never re-enter.
 
+#include "function_hooks.h"
+#include "jbroot.h"
+
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
@@ -59,11 +62,7 @@ namespace {
 constexpr uint16_t kDaemonPort = 6969;
 constexpr uint16_t kNacRelayPort = 19836;
 constexpr uint16_t kFairplayPort = 6968;
-constexpr const char* kLogPath = "/var/jb/tmp/auth-compat.log";
-constexpr const char* kLogBackupPath = "/var/jb/tmp/auth-compat.log.1";
 constexpr off_t kLogMaxBytes = 512 * 1024;
-constexpr const char* kStorefrontFile = "/var/jb/var/db/idroid-auth/storefront.txt";
-constexpr const char* kAuthNativeModeFile = "/var/jb/var/db/idroid-auth/auth_native_mode.txt";
 constexpr const char* kDefaultStorefront = "143465-19,29";  // CN App Store fallback when unsigned-in
 
 static const char* const kAbsintheRequestsJSON =
@@ -108,6 +107,16 @@ NSString* g_cached_md_lu = nil;
 NSString* g_cached_serial_no = nil;
 int64_t g_gsa_cache_ts_ms = 0;
 
+const char* log_path() {
+  static const char* const path = idroid_jbpath("/tmp/auth-compat.log");
+  return path;
+}
+
+const char* log_backup_path() {
+  static const char* const path = idroid_jbpath("/tmp/auth-compat.log.1");
+  return path;
+}
+
 int64_t monotonic_ms() {
   struct timespec ts{};
   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return static_cast<int64_t>(time(nullptr)) * 1000LL;
@@ -131,13 +140,13 @@ void logf(const char* fmt, ...) {
                    tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
                    static_cast<int>(tv.tv_usec / 1000), g_proc, getpid(), msg);
   if (n <= 0) return;
-  int fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+  int fd = open(log_path(), O_WRONLY | O_CREAT | O_APPEND, 0666);
   if (fd >= 0) {
     struct stat st{};
     if (fstat(fd, &st) == 0 && st.st_size >= kLogMaxBytes) {
       close(fd);
-      rename(kLogPath, kLogBackupPath);
-      fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+      rename(log_path(), log_backup_path());
+      fd = open(log_path(), O_WRONLY | O_CREAT | O_APPEND, 0666);
     }
     if (fd >= 0) {
       fchmod(fd, 0666);
@@ -473,17 +482,6 @@ id dict_get_ci(NSDictionary* dict, NSString* key) {
   return nil;
 }
 
-// The request that records the user's agreement after they tap Agree on the Terms page.
-bool url_is_icloud_accept_tos(NSURL* url) {
-  return url_is_icloud_host(url.absoluteString) && [url.path hasPrefix:@"/setup/iosbuddy/acceptTOS"];
-}
-
-// iCloud setup RemoteUI pages (e.g. /setup/iosbuddy/ui/genericTermsUI) and agreeing to them.
-bool url_is_icloud_setup_ui(NSURL* url) {
-  return (url_is_icloud_host(url.absoluteString) && [url.path hasPrefix:@"/setup/iosbuddy/ui/"]) ||
-         url_is_icloud_accept_tos(url);
-}
-
 void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, const char* tag) {
   if (!mreq) return;
   NSString* urlStr = mreq.URL.absoluteString;
@@ -522,7 +520,7 @@ void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, c
     [mreq setValue:srl forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
   }
   static std::atomic<uint32_t> s_align_log{0};
-  if (url_is_icloud_setup_ui(mreq.URL) || s_align_log.fetch_add(1, std::memory_order_relaxed) < 20) {
+  if (s_align_log.fetch_add(1, std::memory_order_relaxed) < 20) {
     logf("aligned %s host=%s path=%s", tag,
          mreq.URL.host.UTF8String ?: "?", mreq.URL.path.UTF8String ?: "/");
   }
@@ -1521,63 +1519,6 @@ static void hook_aa_add_devid_hdr(id self, SEL _cmd) {
   }
 }
 
-// Credential of the last iCloud login request in this process. Memory only, never logged.
-static pthread_mutex_t g_login_cred_mu = PTHREAD_MUTEX_INITIALIZER;
-static NSString* g_login_auth = nil;
-static NSString* g_login_adsid = nil;
-static int64_t g_login_cred_ms = 0;
-constexpr int64_t kLoginCredTtlMs = 5 * 60 * 1000;
-
-static void remember_login_credential(NSURLRequest* req) {
-  NSString* auth = [req valueForHTTPHeaderField:@"Authorization"];
-  if (auth.length == 0) return;
-  pthread_mutex_lock(&g_login_cred_mu);
-  g_login_auth = [auth copy];
-  g_login_adsid = [[req valueForHTTPHeaderField:@"X-Apple-ADSID"] copy];
-  g_login_cred_ms = monotonic_ms();
-  pthread_mutex_unlock(&g_login_cred_mu);
-}
-
-static bool recent_login_credential(NSString** auth_out, NSString** adsid_out) {
-  pthread_mutex_lock(&g_login_cred_mu);
-  bool ok = g_login_auth != nil && monotonic_ms() - g_login_cred_ms < kLoginCredTtlMs;
-  if (!ok) {
-    g_login_auth = nil;
-    g_login_adsid = nil;
-  }
-  *auth_out = g_login_auth;
-  *adsid_out = g_login_adsid;
-  pthread_mutex_unlock(&g_login_cred_mu);
-  return ok;
-}
-
-// Pages iCloud shows in the middle of a sign-in (e.g. Terms after login answers 409) are checked
-// like the login itself, which carries X-Apple-MD / X-Apple-MD-M. The stock code leaves these out
-// while the account has no DSID yet (see hook_aa_dev_prov_info), and Apple answers 401.
-static void align_setup_ui_auth(NSMutableURLRequest* req, NSDictionary* hdrs) {
-  if (!url_is_icloud_setup_ui(req.URL)) return;
-  id md = hdrs[@"X-Apple-I-MD"];
-  id mdm = hdrs[@"X-Apple-I-MD-M"];
-  if ([md isKindOfClass:[NSString class]] && [(NSString*)md length] > 0 &&
-      [mdm isKindOfClass:[NSString class]] && [(NSString*)mdm length] > 0) {
-    [req setValue:(NSString*)md forHTTPHeaderField:@"X-Apple-MD"];
-    [req setValue:(NSString*)mdm forHTTPHeaderField:@"X-Apple-MD-M"];
-  }
-  // Only fill in what is missing: a credential set by the system always wins.
-  NSString* auth = nil;
-  NSString* adsid = nil;
-  if ([req.URL.scheme.lowercaseString isEqualToString:@"https"] &&
-      [req.URL.host.lowercaseString hasPrefix:@"setup.icloud.com"] &&
-      [req valueForHTTPHeaderField:@"Authorization"].length == 0 &&
-      recent_login_credential(&auth, &adsid)) {
-    [req setValue:auth forHTTPHeaderField:@"Authorization"];
-    if (adsid.length > 0 && [req valueForHTTPHeaderField:@"X-Apple-ADSID"].length == 0) {
-      [req setValue:adsid forHTTPHeaderField:@"X-Apple-ADSID"];
-    }
-    logf("SetupUI reused login credential for %s", req.URL.path.UTF8String ?: "/");
-  }
-}
-
 // WebView / ResourceLoadDelegate / RUIHTTPRequest header alignment
 static void align_webview_request(NSMutableURLRequest* req) {
   if (![req isKindOfClass:[NSMutableURLRequest class]] || !req.URL) return;
@@ -1591,7 +1532,6 @@ static void align_webview_request(NSMutableURLRequest* req) {
       [req setValue:(NSString*)v forHTTPHeaderField:k];
     }
   }
-  align_setup_ui_auth(req, hdrs);
   apply_gsa_identity_to_mreq(req, hdrs, "webview");
 }
 
@@ -1623,226 +1563,15 @@ static void hook_ak_srl_sign_common(id self, SEL _cmd, NSMutableURLRequest* req)
   align_webview_request(req);
 }
 
-// --- iCloud setup RemoteUI trace (Preferences only) ---
-// Logs status, content type, sizes, error codes and view controller class names. Never logs
-// bodies, header values or query strings.
-
-static void append_vc_chain(NSMutableString* out, id vc) {
-  SEL topSel = sel_registerName("topViewController");
-  SEL presentedSel = sel_registerName("presentedViewController");
-  for (int depth = 0; vc && depth < 8; ++depth) {
-    [out appendFormat:@"%s%s", depth ? ">" : "", object_getClassName(vc)];
-    if ([vc respondsToSelector:topSel]) {
-      id top = ((id (*)(id, SEL))objc_msgSend)(vc, topSel);
-      if (top) [out appendFormat:@"(%s)", object_getClassName(top)];
-    }
-    vc = [vc respondsToSelector:presentedSel]
-        ? ((id (*)(id, SEL))objc_msgSend)(vc, presentedSel) : nil;
-  }
-}
-
-// Main thread only.
-static NSString* visible_vc_summary() {
-  Class appCls = objc_getClass("UIApplication");
-  SEL sharedSel = sel_registerName("sharedApplication");
-  SEL scenesSel = sel_registerName("connectedScenes");
-  SEL windowsSel = sel_registerName("windows");
-  SEL rootSel = sel_registerName("rootViewController");
-  if (!appCls || ![appCls respondsToSelector:sharedSel]) return @"none";
-  id app = ((id (*)(id, SEL))objc_msgSend)((id)appCls, sharedSel);
-  if (![app respondsToSelector:scenesSel]) return @"none";
-  NSMutableString* out = [NSMutableString string];
-  NSSet* scenes = ((id (*)(id, SEL))objc_msgSend)(app, scenesSel);
-  for (id scene in scenes) {
-    if (![scene respondsToSelector:windowsSel]) continue;
-    NSArray* windows = ((id (*)(id, SEL))objc_msgSend)(scene, windowsSel);
-    for (id window in windows) {
-      if (![window respondsToSelector:rootSel]) continue;
-      id root = ((id (*)(id, SEL))objc_msgSend)(window, rootSel);
-      if (!root) continue;
-      if (out.length > 0) [out appendString:@" | "];
-      append_vc_chain(out, root);
-    }
-  }
-  return out.length > 0 ? out : @"none";
-}
-
-static NSString* join_key_names(NSDictionary* d);
-static NSString* loggable_code(id v);
-
-// Describes an Authorization header without revealing it: scheme, kind of user name, lengths and
-// whether it is the one the login request used.
-static NSString* describe_auth(NSString* auth) {
-  if (auth.length == 0) return @"none";
-  NSString* loginAuth = nil;
-  NSString* loginAdsid = nil;
-  (void)recent_login_credential(&loginAuth, &loginAdsid);
-  int same = [auth isEqualToString:loginAuth] ? 1 : 0;
-  if (![auth hasPrefix:@"Basic "]) {
-    return [NSString stringWithFormat:@"other(%lu) sameAsLogin=%d", (unsigned long)auth.length, same];
-  }
-  NSData* raw = [[NSData alloc] initWithBase64EncodedString:[auth substringFromIndex:6]
-                                                    options:NSDataBase64DecodingIgnoreUnknownCharacters];
-  NSString* dec = raw ? [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] : nil;
-  NSRange colon = dec ? [dec rangeOfString:@":"] : NSMakeRange(NSNotFound, 0);
-  if (colon.location == NSNotFound) {
-    return [NSString stringWithFormat:@"Basic(undecoded) sameAsLogin=%d", same];
-  }
-  NSString* user = [dec substringToIndex:colon.location];
-  NSCharacterSet* notDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
-  const char* kind = "other";
-  if (user.length == 0) kind = "empty";
-  else if ([user isEqualToString:@"(null)"]) kind = "null";
-  else if ([user rangeOfString:@"@"].location != NSNotFound) kind = "email";
-  else if ([user rangeOfCharacterFromSet:notDigits].location == NSNotFound) kind = "dsid";
-  else if ([user isEqualToString:loginAdsid]) kind = "adsid";
-  return [NSString stringWithFormat:@"Basic(user=%s secret=%lu) sameAsLogin=%d", kind,
-          (unsigned long)(dec.length - colon.location - 1), same];
-}
-
-static void trace_setup_ui_task(NSURLSessionTask* task) {
-  static std::atomic<uint32_t> s_seq{0};
-  uint32_t seq = s_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (seq > 12) return;
-  NSURLRequest* req = task.originalRequest;
-  logf("SetupUI #%u start %s %s body=%lu auth=%s hkeys=[%s]", seq, req.HTTPMethod.UTF8String ?: "?",
-       req.URL.path.UTF8String ?: "/", static_cast<unsigned long>(req.HTTPBody.length),
-       describe_auth([req valueForHTTPHeaderField:@"Authorization"]).UTF8String,
-       join_key_names(req.allHTTPHeaderFields).UTF8String ?: "none");
-  for (int delay_s : {3, 20}) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_s * static_cast<int64_t>(NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-      NSHTTPURLResponse* hr = [task.response isKindOfClass:[NSHTTPURLResponse class]]
-          ? (NSHTTPURLResponse*)task.response : nil;
-      NSError* err = task.error;
-      logf("SetupUI #%u +%ds state=%ld http=%ld ct=%s bytes=%lld err=%s/%ld path=%s vc=%s", seq, delay_s,
-           static_cast<long>(task.state), hr ? static_cast<long>(hr.statusCode) : -1L,
-           hr.MIMEType.UTF8String ?: "none", static_cast<long long>(task.countOfBytesReceived),
-           err.domain.UTF8String ?: "none", static_cast<long>(err.code),
-           (hr.URL.path ?: task.currentRequest.URL.path).UTF8String ?: "/",
-           visible_vc_summary().UTF8String ?: "none");
-      if (delay_s == 3 && hr.statusCode >= 400) {
-        NSString* reason = [hr valueForHTTPHeaderField:@"x-apple-reason-code"] ?:
-                           [hr valueForHTTPHeaderField:@"X-MMe-Error"];
-        logf("SetupUI #%u error reason=%s rhkeys=[%s]", seq, loggable_code(reason).UTF8String,
-             join_key_names(hr.allHeaderFields).UTF8String ?: "none");
-      }
-    });
-  }
-}
-
-static void (*orig_url_task_resume)(id, SEL) = nullptr;
-static void hook_url_task_resume(id self, SEL _cmd) {
-  static char kTracedKey;
-  NSURLSessionTask* task = (NSURLSessionTask*)self;
-  if (url_is_icloud_setup_ui(task.originalRequest.URL) &&
-      !objc_getAssociatedObject(self, &kTracedKey)) {
-    objc_setAssociatedObject(self, &kTracedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    trace_setup_ui_task(task);
-  }
-  orig_url_task_resume(self, _cmd);
-}
-
-// The concrete NSURLSessionTask class is private, so find its -resume through a task that is
-// never started. Installed only once a setup page is requested.
-static void install_setup_ui_trace(NSURLRequest* req) {
-  if (!g_is_preferences || ![req isKindOfClass:[NSURLRequest class]] ||
-      !url_is_icloud_setup_ui(req.URL)) {
-    return;
-  }
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    NSURLSession* session = [NSURLSession
-        sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
-    NSURLSessionTask* probe = [session dataTaskWithURL:[NSURL URLWithString:@"http://127.0.0.1/"]];
-    Method m = class_getInstanceMethod(object_getClass(probe), @selector(resume));
-    if (m) {
-      // Set the original first: other threads may resume tasks as soon as the hook is in place.
-      orig_url_task_resume = (void (*)(id, SEL))method_getImplementation(m);
-      method_setImplementation(m, (IMP)hook_url_task_resume);
-    }
-    logf("SetupUI trace installed=%d", m != nullptr);
-    [session invalidateAndCancel];
-  });
-}
-
 static void (*orig_rui_load_req)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_rui_load_req(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
-  install_setup_ui_trace(req);
   if (orig_rui_load_req) orig_rui_load_req(self, _cmd, req);
-}
-
-// These endpoints are addressed as Settings would, not as akd: same device model and OS as the
-// rest of the sign-in, but the AppleAccount / Preferences bundle. Header set as documented by
-// wanderdev0/FindMy.py (findmy/reports/terms.py, MIT).
-constexpr const char* kSetupUiBundle = "<com.apple.AppleAccount/1.0 (com.apple.Preferences/1112.96)>";
-
-static NSString* setup_ui_client_info(NSString* gsaClientInfo) {
-  if (![gsaClientInfo isKindOfClass:[NSString class]]) return nil;
-  NSRange last = [gsaClientInfo rangeOfString:@"<" options:NSBackwardsSearch];
-  if (last.location == NSNotFound || last.location == 0) return nil;
-  return [[gsaClientInfo substringToIndex:last.location]
-      stringByAppendingString:[NSString stringWithUTF8String:kSetupUiBundle]];
-}
-
-// "<model> <os;version;build> <bundle>" -> "build"
-static NSString* client_info_build(NSString* ci) {
-  NSArray<NSString*>* groups = [ci componentsSeparatedByString:@">"];
-  if (groups.count < 2) return nil;
-  return [[groups[1] componentsSeparatedByString:@";"] lastObject];
-}
-
-// Settings asks up to three times per sign-in, so alternate two forms and let the log tell which
-// one Apple accepts: "minimal" sends only the documented headers, "stock" keeps everything iOS
-// sent. Agreeing reuses the form of the page the user is looking at.
-static void address_setup_ui_as_settings(NSMutableURLRequest* req) {
-  if (!g_is_preferences || ![req isKindOfClass:[NSMutableURLRequest class]] ||
-      !url_is_icloud_setup_ui(req.URL)) {
-    return;
-  }
-  static std::atomic<uint32_t> s_attempt{0};
-  bool accepting = url_is_icloud_accept_tos(req.URL);
-  uint32_t attempt = accepting ? s_attempt.load(std::memory_order_relaxed)
-                               : s_attempt.fetch_add(1, std::memory_order_relaxed) + 1;
-  bool minimal = attempt % 2 == 1;
-
-  NSDictionary* hdrs = fetch_anisette_json(false);
-  NSString* ci = setup_ui_client_info(hdrs[@"X-Idroid-GSA-Client-Info"]);
-  if (ci) [req setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
-  [req setValue:@"repairSteps=" forHTTPHeaderField:@"Cookie"];
-  for (NSString* k in @[@"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone"]) {
-    id v = hdrs[k];
-    if ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0) {
-      [req setValue:(NSString*)v forHTTPHeaderField:k];
-    }
-  }
-  NSString* locale = [[NSLocale currentLocale] localeIdentifier];
-  if (locale.length > 0) [req setValue:locale forHTTPHeaderField:@"X-Apple-I-Locale"];
-
-  if (minimal) {
-    for (NSString* k in @[@"X-Apple-GS-Token", @"X-Apple-ADSID", @"X-Apple-MD", @"X-Apple-MD-M"]) {
-      [req setValue:nil forHTTPHeaderField:k];
-    }
-    NSString* build = client_info_build(ci);
-    if (build.length > 0) {
-      [req setValue:[NSString stringWithFormat:@"iOS iPhone %@ iPhone Setup Assistant", build]
-          forHTTPHeaderField:@"User-Agent"];
-    }
-    if (!accepting) {
-      [req setValue:@"application/x-buddyml" forHTTPHeaderField:@"Accept"];
-      [req setValue:@"text/plist" forHTTPHeaderField:@"Content-Type"];
-    }
-  }
-  logf("SetupUI as Settings attempt=%u form=%s accepting=%d ci=%d", attempt,
-       minimal ? "minimal" : "stock", accepting ? 1 : 0, ci != nil ? 1 : 0);
 }
 
 static void (*orig_rui_load_req_main)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_rui_load_req_main(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
-  address_setup_ui_as_settings(req);
-  install_setup_ui_trace(req);
   if (orig_rui_load_req_main) orig_rui_load_req_main(self, _cmd, req);
 }
 
@@ -1998,7 +1727,6 @@ static id align_aa_token_exchange_req(id reqObj, const char* tag) {
     [mreq setValue:md forHTTPHeaderField:@"X-Apple-MD"];
     [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
   }
-  remember_login_credential(mreq);
   NSString* hkeys = join_key_names(mreq.allHTTPHeaderFields);
   NSString* auth = [mreq valueForHTTPHeaderField:@"Authorization"];
   NSString* authScheme = @"none";
@@ -2123,42 +1851,6 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
   });
 }
 
-// Returns v only when it is a short machine code (e.g. an ErrorID), so user-facing text that could
-// contain an account name or email is never logged.
-static NSString* loggable_code(id v) {
-  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v stringValue];
-  if (![v isKindOfClass:[NSString class]]) return @"none";
-  NSString* str = (NSString*)v;
-  if (str.length == 0) return @"none";
-  static NSCharacterSet* const kBad = [[NSCharacterSet
-      characterSetWithCharactersInString:
-          @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"] invertedSet];
-  if (str.length > 64 || [str rangeOfCharacterFromSet:kBad].location != NSNotFound) return @"(text)";
-  return str;
-}
-
-// Scheme, host, path and query key names of a link. Path parts that could identify an account
-// (long, or containing '@' or 6+ digits) and all query values are left out.
-static NSString* loggable_link(id v) {
-  if (![v isKindOfClass:[NSString class]] || [(NSString*)v length] == 0) return @"none";
-  NSURLComponents* c = [NSURLComponents componentsWithString:(NSString*)v];
-  if (!c) return @"(text)";
-  if (c.scheme.length == 0) return loggable_code(v);
-  NSMutableString* out = [NSMutableString stringWithFormat:@"%@://%@", c.scheme, c.host ?: @""];
-  for (NSString* part in [c.path componentsSeparatedByString:@"/"]) {
-    if (part.length == 0) continue;
-    NSUInteger digits = 0;
-    for (NSUInteger i = 0; i < part.length; ++i) {
-      unichar ch = [part characterAtIndex:i];
-      if (ch >= '0' && ch <= '9') ++digits;
-    }
-    bool hide = part.length > 40 || digits >= 6 || [part rangeOfString:@"@"].location != NSNotFound;
-    [out appendFormat:@"/%@", hide ? @"*" : part];
-  }
-  for (NSURLQueryItem* q in c.queryItems) [out appendFormat:@" ?%@", loggable_code(q.name)];
-  return out;
-}
-
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 static aa_resp_init_fn_t orig_aa_resp_init_media = nullptr;
@@ -2190,20 +1882,7 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) {
-        NSDictionary* pd = (NSDictionary*)pl;
-        bkeys = join_key_names(pd);
-        if (httpSt >= 400) {
-          logf("AAResponse error path=%s http=%ld ErrorID=%s DialogType=%s localizedError=%s",
-               path.UTF8String ?: "/", httpSt, loggable_code(pd[@"ErrorID"]).UTF8String,
-               loggable_code(pd[@"DialogType"]).UTF8String,
-               loggable_code(pd[@"localizedError"]).UTF8String);
-          logf("AAResponse links default=%s alternate=%s help=%s",
-               loggable_link(pd[@"DefaultButtonLink"]).UTF8String,
-               loggable_link(pd[@"AlternateButtonLink"]).UTF8String,
-               loggable_link(pd[@"HelpLink"]).UTF8String);
-        }
-      }
+      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
     }
     logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
@@ -2473,7 +2152,8 @@ enum class AuthNativeMode { kOff = 0, kFast = 1, kItunesUa = 2, kMacFast = 3 };
 
 static AuthNativeMode read_auth_native_mode() {
   char buf[32] = "";
-  int fd = open(kAuthNativeModeFile, O_RDONLY);
+  static const char* const path = idroid_jbpath("/var/db/idroid-auth/auth_native_mode.txt");
+  int fd = open(path, O_RDONLY);
   if (fd < 0) return AuthNativeMode::kMacFast;  // default: /auth/v1/native/fast + macOS dt:1 UA (matches SAP-200)
   ssize_t n = read(fd, buf, sizeof(buf) - 1);
   close(fd);
@@ -4142,6 +3822,11 @@ static bool dd_fetch_plaintext_ipa(uint64_t itemId, uint64_t evid, uint64_t dsid
   return false;
 }
 
+static std::string dd_sinf_path(uint64_t itemId) {
+  static const char* const dir = idroid_jbpath("/tmp");
+  return std::string(dir) + "/idroid_sinf_" + std::to_string(itemId) + ".bin";
+}
+
 static void dd_cache_sinf(uint64_t itemId, NSString* bid, NSData* sinf) {
   if (!sinf.length) return;
   pthread_mutex_lock(&g_dd_mu);
@@ -4151,9 +3836,7 @@ static void dd_cache_sinf(uint64_t itemId, NSString* bid, NSData* sinf) {
   if (bid.length > 0) g_dd_sinf_by_bundle[bid] = [sinf copy];
   pthread_mutex_unlock(&g_dd_mu);
   if (itemId > 0) {
-    char p[128];
-    snprintf(p, sizeof(p), "/var/jb/tmp/idroid_sinf_%llu.bin", static_cast<unsigned long long>(itemId));
-    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(dd_sinf_path(itemId).c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd >= 0) { (void)write(fd, sinf.bytes, sinf.length); close(fd); }
   }
 }
@@ -4165,9 +3848,7 @@ static NSData* dd_load_sinf(uint64_t itemId, NSString* bid) {
   pthread_mutex_unlock(&g_dd_mu);
   if (found.length > 0) return found;
   if (itemId > 0) {
-    char p[128];
-    snprintf(p, sizeof(p), "/var/jb/tmp/idroid_sinf_%llu.bin", static_cast<unsigned long long>(itemId));
-    NSData* d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:p]];
+    NSData* d = [NSData dataWithContentsOfFile:@(dd_sinf_path(itemId).c_str())];
     if (d.length > 0) return d;
   }
   return nil;
@@ -5448,7 +5129,7 @@ static NSString* get_cached_store_guid() {
     }
   }
   if (!found) {
-    NSData* d = [NSData dataWithContentsOfFile:@"/var/jb/var/db/idroid-auth/identity.json"];
+    NSData* d = [NSData dataWithContentsOfFile:@(idroid_jbpath("/var/db/idroid-auth/identity.json"))];
     if (d.length > 0) {
       id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
       if ([obj isKindOfClass:[NSDictionary class]]) {
@@ -6338,7 +6019,7 @@ static void on_image_added(const struct mach_header*, intptr_t) {
 
 void load_storefront() {
   char buf[64] = "";
-  int fd = open(kStorefrontFile, O_RDONLY);
+  int fd = open(idroid_jbpath("/var/db/idroid-auth/storefront.txt"), O_RDONLY);
   if (fd >= 0) {
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
@@ -6401,6 +6082,13 @@ static void auth_compat_init(void) {
   logf("v%s loaded in pid=%d uid=%u (auth=%d store=%d akd=%d sf=%s)",
        IDROID_PKG_VERSION, getpid(), getuid(), g_is_auth_proc, g_is_store_proc, g_is_akd,
        g_storefront ? g_storefront.UTF8String : "none");
+
+  const int function_hooks = install_function_hooks(g_proc);
+  if (function_hooks != 0) {
+    logf(function_hooks > 0 ? "HOOK   %d C function(s) hooked"
+                            : "HOOK   MSHookFunction not found, C functions not hooked (%d)",
+         function_hooks);
+  }
 
   install_all_hooks();
   if (!g_is_mad) {
