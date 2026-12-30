@@ -1189,11 +1189,25 @@ static void hook_br_did_change(id, SEL, id, int changeType, id, id) {
 }
 
 static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
-// Under the mutex, for each account: when it was last renewed (monotonic ms), and how many further
-// requests have been answered from that since.
+// Under the mutex, for each account: when it was last renewed (monotonic ms), how many further
+// requests have been answered from that since, and for how long (ms) they are.
 static NSMutableDictionary<NSString*, NSArray<NSNumber*>*>* g_aa_renewed = nil;
 constexpr int64_t kRenewFreshMs = 60000;
+constexpr int64_t kRenewFreshMaxMs = 3600000;
+constexpr int64_t kRenewQuietMs = 1800000;
 constexpr long long kRenewFreshAnswers = 5;  // more, and somebody retries in a loop: that gets "rejected"
+
+// For how long a renewal made now answers background requests. A service that Apple refuses in spite
+// of new credentials asks again as soon as it may, and each renewal is a full sign-in: double the time
+// for those, up to an hour. Back to a minute once nobody asked for a while, or the user did.
+static int64_t next_renew_window_ms(int64_t now, NSArray<NSNumber*>* last, bool interactive) {
+  if (interactive || last == nil) return kRenewFreshMs;
+  int64_t window = last[2].longLongValue;
+  int64_t since = now - last[0].longLongValue;
+  if (since < window) return window;  // another request of the same burst
+  if (since > window + kRenewQuietMs || last[1].longLongValue == 0) return kRenewFreshMs;
+  return window * 2 < kRenewFreshMaxMs ? window * 2 : kRenewFreshMaxMs;
+}
 
 static NSString* acct_ident(id account) {
   if (!account || ![account respondsToSelector:sel_registerName("identifier")]) return nil;
@@ -1251,9 +1265,9 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
     if (!is_interactive) {
       pthread_mutex_lock(&g_aa_renew_mu);
       NSArray<NSNumber*>* last = acctIdent ? g_aa_renewed[acctIdent] : nil;
-      bool recent = last != nil && monotonic_ms() - last[0].longLongValue < kRenewFreshMs;
+      bool recent = last != nil && monotonic_ms() - last[0].longLongValue < last[2].longLongValue;
       long long answers = recent ? last[1].longLongValue + 1 : 0;
-      if (recent) g_aa_renewed[acctIdent] = @[ last[0], @(answers) ];
+      if (recent) g_aa_renewed[acctIdent] = @[ last[0], @(answers), last[2] ];
       pthread_mutex_unlock(&g_aa_renew_mu);
       if (recent) {
         static std::atomic<uint32_t> s_bg_drop{0};
@@ -1280,16 +1294,20 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
     void (^origCb)(NSNumber*, NSError*) = comp;
     void (^wrap)(NSNumber*, NSError*) = ^(NSNumber* resObj, NSError* err) {
       long rv = [resObj respondsToSelector:@selector(longValue)] ? [resObj longValue] : -1L;
+      long long windowSec = 0;
       if (rv == 0L) {
         pthread_mutex_lock(&g_aa_renew_mu);
         if (acctIdent) {
           if (!g_aa_renewed) g_aa_renewed = [NSMutableDictionary dictionaryWithCapacity:4];
-          g_aa_renewed[acctIdent] = @[ @(monotonic_ms()), @0 ];
+          int64_t now = monotonic_ms();
+          int64_t window = next_renew_window_ms(now, g_aa_renewed[acctIdent], is_interactive);
+          g_aa_renewed[acctIdent] = @[ @(now), @0, @(window) ];
+          windowSec = window / 1000;
         }
         pthread_mutex_unlock(&g_aa_renew_mu);
       }
-      logf("ACD renewCredentials client=%s type=%s res=%ld err=%s:%ld",
-           clientTag.UTF8String ?: "unknown", typeCopy.UTF8String ?: "?", rv,
+      logf("ACD renewCredentials client=%s type=%s next=%llds res=%ld err=%s:%ld",
+           clientTag.UTF8String ?: "unknown", typeCopy.UTF8String ?: "?", windowSec, rv,
            (err && err.domain.UTF8String) ? err.domain.UTF8String : "none",
            err ? static_cast<long>(err.code) : 0L);
       if (origCb) origCb(resObj, err);
@@ -1379,6 +1397,78 @@ static void hook_aaui_signin_results(id self, SEL _cmd, id controller, id result
   }
   logf("AAUISignIn iCloud failed, closing the sign-in");
   ((void (*)(id, SEL, id))objc_msgSend)(delegate, cancelSel, self);
+}
+
+// The Apple Account page starts a row's spinner ("Sign-In & Security", "Personal Information"), asks
+// akd for a load delegate and then loads Apple's page. It gives no completion, so when akd refuses or
+// nothing answers, the row spins for ever. Log each step, and end the wait with the page's own alert.
+constexpr int64_t kAccountPageWaitSec = 60;
+static std::atomic<uint32_t> g_account_page_load{0};
+
+static id account_page_loading_row(id page) {
+  Ivar row = class_getInstanceVariable(object_getClass(page), "_activelyLoadingSpecifier");
+  return row ? object_getIvar(page, row) : nil;
+}
+
+// Only while the row that started this load still spins.
+static void account_page_give_up(id page, uint32_t load, id row, const char* why) {
+  if (g_account_page_load.load(std::memory_order_acquire) != load ||
+      !row || account_page_loading_row(page) != row) {
+    return;
+  }
+  logf("account page #%u gave up: %s", load, why);
+  SEL stopSel = sel_registerName("_stopSpinnerInActiveSpecifier");
+  SEL alertSel = sel_registerName("_showAccountDetailsUnavailableAlert");
+  if ([page respondsToSelector:stopSel]) ((void (*)(id, SEL))objc_msgSend)(page, stopSel);
+  if ([page respondsToSelector:alertSel]) ((void (*)(id, SEL))objc_msgSend)(page, alertSel);
+}
+
+static id (*orig_aaui_load_remote)(id, SEL, id, id, id, id) = nullptr;
+static id hook_aaui_load_remote(id self, SEL _cmd, id request, id identifier, id preparation, id completion) {
+  uint32_t load = g_account_page_load.fetch_add(1, std::memory_order_acq_rel) + 1;
+  logf("account page #%u start %s", load,
+       [identifier isKindOfClass:[NSString class]] ? [(NSString*)identifier UTF8String] : "?");
+  __weak id weakPage = self;
+  id row = account_page_loading_row(self);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kAccountPageWaitSec * static_cast<int64_t>(NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+    id page = weakPage;
+    if (page) account_page_give_up(page, load, row, "no page after 60 s");
+  });
+  return orig_aaui_load_remote
+      ? orig_aaui_load_remote(self, _cmd, request, identifier, preparation, completion) : nil;
+}
+
+static void (*orig_aaui_get_load_delegate)(id, SEL, id) = nullptr;
+static void hook_aaui_get_load_delegate(id self, SEL _cmd, id completion) {
+  if (!orig_aaui_get_load_delegate) return;
+  uint32_t load = g_account_page_load.load(std::memory_order_acquire);
+  int64_t start = monotonic_ms();
+  void (^origCb)(id, NSError*) = [completion copy];
+  __weak id weakPage = self;
+  id row = account_page_loading_row(self);
+  orig_aaui_get_load_delegate(self, _cmd, ^(id delegate, NSError* err) {
+    logf("account page #%u load delegate ok=%d err=%s:%ld ms=%lld", load, delegate ? 1 : 0,
+         err.domain.UTF8String ?: "none", static_cast<long>(err.code),
+         static_cast<long long>(monotonic_ms() - start));
+    if (origCb) origCb(delegate, err);
+    if (delegate) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      id page = weakPage;
+      if (page) account_page_give_up(page, load, row, "akd gave no load delegate");
+    });
+  });
+}
+
+static void (*orig_aaui_page_response)(id, SEL, id, id) = nullptr;
+static void hook_aaui_page_response(id self, SEL _cmd, id controller, id response) {
+  if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+    NSHTTPURLResponse* hr = (NSHTTPURLResponse*)response;
+    logf("account page #%u response host=%s path=%s http=%ld",
+         g_account_page_load.load(std::memory_order_acquire),
+         hr.URL.host.UTF8String ?: "?", hr.URL.path.UTF8String ?: "/", static_cast<long>(hr.statusCode));
+  }
+  if (orig_aaui_page_response) orig_aaui_page_response(self, _cmd, controller, response);
 }
 
 // iDroid has no backupd (MobileBackup) or SEP Find My Activation Lock hardware:
@@ -6139,6 +6229,9 @@ void install_all_hooks() {
     if (g_is_preferences) {
       added += hook_method("AAUIGenericTermsRemoteUI", "presentFromViewController:modal:", false, (IMP)hook_aaui_terms_present, (IMP*)&orig_aaui_terms_present);
       added += hook_method("AAUISignInController", "serviceSignInController:didCompleteWithOperationsResults:", false, (IMP)hook_aaui_signin_results, (IMP*)&orig_aaui_signin_results);
+      added += hook_method("AAUIAppleAccountViewController", "_loadRemoteRequest:withIdentifier:preparation:completion:", false, (IMP)hook_aaui_load_remote, (IMP*)&orig_aaui_load_remote);
+      added += hook_method("AAUIAppleAccountViewController", "_getServerUILoadDelegateWithCompletion:", false, (IMP)hook_aaui_get_load_delegate, (IMP*)&orig_aaui_get_load_delegate);
+      added += hook_method("AAUIAppleAccountViewController", "remoteUIController:didReceiveHTTPResponse:", false, (IMP)hook_aaui_page_response, (IMP*)&orig_aaui_page_response);
       added += hook_method("IDSSignInController", "signInTimeout", false, (IMP)hook_ids_signin_timeout, (IMP*)&orig_ids_signin_timeout);
       added += hook_method("IDSSignInController", "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", false, (IMP)hook_ids_signin_cred, (IMP*)&orig_ids_signin_cred);
       added += hook_method("IDSSignInController", "signInUsername:onService:waitUntilRegistered:withCompletion:", false, (IMP)hook_ids_signin_user, (IMP*)&orig_ids_signin_user);
@@ -6324,6 +6417,15 @@ static Class hook_bundle_principal_cls(id self, SEL _cmd) {
 static void on_image_added(const struct mach_header*, intptr_t) {
   if (g_in_add_image_register.load(std::memory_order_acquire) != 0) return;
   install_all_hooks();
+  // Settings loads its Apple Account page as a bundle, and the classes of the image being added may
+  // not be registered yet. Look again once this load is done.
+  static std::atomic<bool> s_again{false};
+  if (g_is_preferences && !s_again.exchange(true, std::memory_order_acq_rel)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      s_again.store(false, std::memory_order_release);
+      install_all_hooks();
+    });
+  }
 }
 
 void load_storefront() {
