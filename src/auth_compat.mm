@@ -484,6 +484,23 @@ id dict_get_ci(NSDictionary* dict, NSString* key) {
   return nil;
 }
 
+// Some paths name the account (/v1/accounts/<dsid>/devices/<uuid>/...). Log them without such parts:
+// anything with five digits or more in one component.
+NSString* path_for_log(NSString* path) {
+  if (![path isKindOfClass:[NSString class]] || path.length == 0) return @"/";
+  NSMutableArray<NSString*>* parts = [[path componentsSeparatedByString:@"/"] mutableCopy];
+  for (NSUInteger i = 0; i < parts.count; i++) {
+    NSString* part = parts[i];
+    unsigned digits = 0;
+    for (NSUInteger j = 0; j < part.length; j++) {
+      unichar c = [part characterAtIndex:j];
+      if (c >= '0' && c <= '9') digits++;
+    }
+    if (digits >= 5) parts[i] = @"*";
+  }
+  return [parts componentsJoinedByString:@"/"];
+}
+
 void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, const char* tag) {
   if (!mreq) return;
   NSString* urlStr = mreq.URL.absoluteString;
@@ -524,7 +541,7 @@ void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, c
   static std::atomic<uint32_t> s_align_log{0};
   if (s_align_log.fetch_add(1, std::memory_order_relaxed) < 20) {
     logf("aligned %s host=%s path=%s", tag,
-         mreq.URL.host.UTF8String ?: "?", mreq.URL.path.UTF8String ?: "/");
+         mreq.URL.host.UTF8String ?: "?", path_for_log(mreq.URL.path).UTF8String ?: "/");
   }
 }
 
@@ -1466,9 +1483,76 @@ static void hook_aaui_page_response(id self, SEL _cmd, id controller, id respons
     NSHTTPURLResponse* hr = (NSHTTPURLResponse*)response;
     logf("account page #%u response host=%s path=%s http=%ld",
          g_account_page_load.load(std::memory_order_acquire),
-         hr.URL.host.UTF8String ?: "?", hr.URL.path.UTF8String ?: "/", static_cast<long>(hr.statusCode));
+         hr.URL.host.UTF8String ?: "?", path_for_log(hr.URL.path).UTF8String ?: "/", static_cast<long>(hr.statusCode));
   }
   if (orig_aaui_page_response) orig_aaui_page_response(self, _cmd, controller, response);
+}
+
+// RemoteUI loads these pages. Log how each request ends there too, whichever screen started it.
+static void (*orig_rui_fail)(id, SEL, NSError*, NSURLRequest*) = nullptr;
+static void hook_rui_fail(id self, SEL _cmd, NSError* err, NSURLRequest* req) {
+  NSURL* u = [req isKindOfClass:[NSURLRequest class]] ? req.URL : nil;
+  logf("RemoteUI failed host=%s path=%s err=%s:%ld", u.host.UTF8String ?: "?",
+       path_for_log(u.path).UTF8String ?: "/", err.domain.UTF8String ?: "none",
+       static_cast<long>(err.code));
+  if (orig_rui_fail) orig_rui_fail(self, _cmd, err, req);
+}
+
+static BOOL (*orig_rui_valid)(id, SEL, id, NSURLRequest*) = nullptr;
+static BOOL hook_rui_valid(id self, SEL _cmd, id response, NSURLRequest* req) {
+  BOOL valid = orig_rui_valid ? orig_rui_valid(self, _cmd, response, req) : YES;
+  if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+    NSHTTPURLResponse* hr = (NSHTTPURLResponse*)response;
+    logf("RemoteUI response host=%s path=%s http=%ld type=%s valid=%d", hr.URL.host.UTF8String ?: "?",
+         path_for_log(hr.URL.path).UTF8String ?: "/", static_cast<long>(hr.statusCode),
+         hr.MIMEType.UTF8String ?: "none", valid ? 1 : 0);
+  }
+  return valid;
+}
+
+// AuthKit's URL session context sees Apple's orders about the device identity (HTTP 431, 433-435,
+// 441-444) before the caller does, and may send the request again.
+// - 433 and 434 are limited in answer_anisette_reset. The others have no limit, and iDroid cannot
+//   carry them out (no device attestation): after a few, let the caller have the answer.
+// - The newer method answers only 433-435; for another order it calls nothing back, and the request
+//   never ends. Answer it here. All-zero arguments mean "do not send again".
+constexpr long kIdentityOrderMax = 4;
+static const char kIdentityOrderKey = 0;
+
+static bool stop_identity_order(id task, id response, const char* tag, bool knowsOnly433To435) {
+  if (![response isKindOfClass:[NSHTTPURLResponse class]]) return false;
+  NSHTTPURLResponse* hr = (NSHTTPURLResponse*)response;
+  long status = static_cast<long>(hr.statusCode);
+  long count = 0;
+  if (task) {
+    NSNumber* seen = objc_getAssociatedObject(task, &kIdentityOrderKey);
+    count = [seen longValue] + 1;
+    objc_setAssociatedObject(task, &kIdentityOrderKey, @(count), OBJC_ASSOCIATION_RETAIN);
+  }
+  bool handled = status == 433 || status == 434 || (knowsOnly433To435 && status == 435);
+  bool stop = !handled && (knowsOnly433To435 || count > kIdentityOrderMax);
+  logf("AuthKit %s host=%s path=%s http=%ld count=%ld%s", tag, hr.URL.host.UTF8String ?: "?",
+       path_for_log(hr.URL.path).UTF8String ?: "/", status, count, stop ? " -> not sent again" : "");
+  return stop;
+}
+
+typedef void (*ak_ctx_fn_t)(id, SEL, id, id, id, id);
+static ak_ctx_fn_t orig_ak_ctx_headers = nullptr;
+static void hook_ak_ctx_headers(id self, SEL _cmd, id session, id task, id response, id handler) {
+  if (handler && stop_identity_order(task, response, "headers", false)) {
+    ((void (^)(BOOL, id))handler)(NO, nil);
+    return;
+  }
+  if (orig_ak_ctx_headers) orig_ak_ctx_headers(self, _cmd, session, task, response, handler);
+}
+
+static ak_ctx_fn_t orig_ak_ctx_request = nullptr;
+static void hook_ak_ctx_request(id self, SEL _cmd, id session, id task, id response, id handler) {
+  if (handler && stop_identity_order(task, response, "request", true)) {
+    ((void (^)(id, id, id))handler)(nil, nil, nil);
+    return;
+  }
+  if (orig_ak_ctx_request) orig_ak_ctx_request(self, _cmd, session, task, response, handler);
 }
 
 // iDroid has no backupd (MobileBackup) or SEP Find My Activation Lock hardware:
@@ -1870,7 +1954,7 @@ static id align_aa_token_exchange_req(id reqObj, const char* tag) {
     }
   }
   logf("aligned %s %s %s auth=%s(%lu) ct=%s origCi=%.40s ua=%.60s hkeys=[%s] body=%lu bkeys=[%s] uikeys=[%s]",
-       tag, mreq.HTTPMethod.UTF8String ?: "?", mreq.URL.path.UTF8String ?: "/",
+       tag, mreq.HTTPMethod.UTF8String ?: "?", path_for_log(mreq.URL.path).UTF8String ?: "/",
        authScheme.UTF8String ?: "none", static_cast<unsigned long>(auth.length),
        ct.UTF8String ?: "none", origCi.UTF8String ?: "none", ua.UTF8String ?: "none",
        hkeys.UTF8String ?: "none", static_cast<unsigned long>(bd.length),
@@ -2131,7 +2215,7 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
         id srlObj = dict_get_ci(m, @"X-Apple-I-SRL-NO");
         unsigned long srlLen = [srlObj isKindOfClass:[NSString class]] ? (unsigned long)[(NSString*)srlObj length] : 0UL;
         logf("AAURLSessionCtx path=%s resp=%ld retry=1 srlLen=%lu in=[%s] out=[%s]",
-             pu.path.UTF8String ?: "/", respSt, srlLen, inKeys.UTF8String ?: "none",
+             path_for_log(pu.path).UTF8String ?: "/", respSt, srlLen, inKeys.UTF8String ?: "none",
              join_key_names(m).UTF8String ?: "none");
         cb(shouldRetry, [m copy]);
         return;
@@ -2139,7 +2223,7 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
     }
     NSURL* pu = [NSURL URLWithString:urlCopy];
     logf("AAURLSessionCtx path=%s resp=%ld retry=%d in=[%s]",
-         pu.path.UTF8String ?: "/", respSt, shouldRetry ? 1 : 0, inKeys.UTF8String ?: "none");
+         path_for_log(pu.path).UTF8String ?: "/", respSt, shouldRetry ? 1 : 0, inKeys.UTF8String ?: "none");
     cb(shouldRetry, hdrsIn);
   });
 }
@@ -2217,7 +2301,7 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
       if (httpSt == 409 && [path isEqualToString:@"/setup/signin/v2/login"]) show_apple_login_error(ret, pl);
     }
     logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
-         host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
+         host.UTF8String ?: "?", path_for_log(path).UTF8String ?: "/", httpSt, plistSt,
          [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData*)data length] : 0UL,
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
          mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
@@ -6205,6 +6289,11 @@ void install_all_hooks() {
     added += hook_method("RUIHTTPRequest", "loadRequest:", false, (IMP)hook_rui_load_req, (IMP*)&orig_rui_load_req);
     added += hook_method("RUIHTTPRequest", "_loadRequestMain:", false, (IMP)hook_rui_load_req_main, (IMP*)&orig_rui_load_req_main);
 
+    added += hook_method("RUILoader", "failWithError:forRequest:", false, (IMP)hook_rui_fail, (IMP*)&orig_rui_fail);
+    added += hook_method("RUILoader", "receivedValidResponse:forRequest:", false, (IMP)hook_rui_valid, (IMP*)&orig_rui_valid);
+    added += hook_method("AKAppleIDSession", "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", false, (IMP)hook_ak_ctx_headers, (IMP*)&orig_ak_ctx_headers);
+    added += hook_method("AKAppleIDSession", "URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:", false, (IMP)hook_ak_ctx_request, (IMP*)&orig_ak_ctx_request);
+
     if (g_is_akd) {
       added += hook_method("AIASSession",
           "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
@@ -6386,7 +6475,17 @@ void install_all_hooks() {
                          true, (IMP)hook_mi_validate_sig, (IMP*)&orig_mi_validate_sig);
   }
 
+  // Which parts of the Apple Account page this iOS version has, once.
+  static bool s_page_logged = false;
+  bool logPage = g_is_preferences && !s_page_logged && objc_getClass("AAUIAppleAccountViewController");
+  if (logPage) s_page_logged = true;
   pthread_mutex_unlock(&g_hook_mu);
+  if (logPage) {
+    logf("v" IDROID_PKG_VERSION " account page hooks: load=%d delegate=%d response=%d rui=%d/%d authkit=%d/%d",
+         orig_aaui_load_remote != nullptr, orig_aaui_get_load_delegate != nullptr,
+         orig_aaui_page_response != nullptr, orig_rui_fail != nullptr, orig_rui_valid != nullptr,
+         orig_ak_ctx_headers != nullptr, orig_ak_ctx_request != nullptr);
+  }
   if (added > 0) {
     logf("installed %d ObjC hooks (auth=%d store=%d cdpd=%d akd=%d installd=%d)",
          added, g_is_auth_proc, g_is_store_proc, g_is_cdpd, g_is_akd, g_is_installd);
