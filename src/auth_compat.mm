@@ -23,6 +23,7 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <initializer_list>
 #include <mach-o/dyld.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
@@ -1488,10 +1489,174 @@ static void hook_aaui_page_response(id self, SEL _cmd, id controller, id respons
   if (orig_aaui_page_response) orig_aaui_page_response(self, _cmd, controller, response);
 }
 
+// iOS 27 does not open these pages through _loadRemoteRequest:, and it signs their requests as soon as
+// the Apple Account screen opens. What follows only reports which code does that and how far each
+// request gets. The lines also go to account-page.log, which starts anew with each Settings process.
+static void page_logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void page_logf(const char* fmt, ...) {
+  char msg[1000];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  logf("account page: %s", msg);
+
+  static const char* const path = idroid_jbpath("/tmp/account-page.log");
+  static std::atomic<bool> s_started{false};
+  static std::atomic<uint32_t> s_lines{0};
+  if (s_lines.fetch_add(1, std::memory_order_relaxed) >= 300) return;
+  const int64_t ms = monotonic_ms();
+  char line[1100];
+  int n = snprintf(line, sizeof(line), "%lld.%03lld %s\n", static_cast<long long>(ms / 1000),
+                   static_cast<long long>(ms % 1000), msg);
+  int flags = O_WRONLY | O_CREAT | O_APPEND;
+  if (!s_started.exchange(true, std::memory_order_acq_rel)) flags |= O_TRUNC;
+  int fd = open(path, flags, 0644);
+  if (fd < 0) return;
+  if (n > 0) (void)write(fd, line, strnlen(line, sizeof(line)));
+  close(fd);
+}
+
+static void page_log_callers(const char* what) {
+  NSArray<NSNumber*>* frames = [NSThread callStackReturnAddresses];
+  std::string out;
+  for (NSUInteger i = 2; i < frames.count && i < 18; i++) {
+    const void* addr = reinterpret_cast<const void*>(frames[i].unsignedLongValue);
+    Dl_info di{};
+    if (dladdr(addr, &di) == 0 || !di.dli_fname) continue;
+    const char* slash = strrchr(di.dli_fname, '/');
+    char one[200];
+    const uintptr_t base = reinterpret_cast<uintptr_t>(di.dli_sname ? di.dli_saddr : di.dli_fbase);
+    snprintf(one, sizeof(one), " < %s %s+0x%lx", slash ? slash + 1 : di.dli_fname,
+             di.dli_sname ? di.dli_sname : "",
+             static_cast<unsigned long>(reinterpret_cast<uintptr_t>(addr) - base));
+    if (out.size() + strlen(one) > 800) break;
+    out += one;
+  }
+  page_logf("%s%s", what, out.c_str());
+}
+
+static bool is_account_page_url(NSURL* u) {
+  return [u.host.lowercaseString isEqualToString:@"gsa.apple.com"] &&
+         [u.path hasPrefix:@"/appleid/settings/account/manage"];
+}
+
+static void page_log_names(const char* what, NSArray<NSString*>* names) {
+  NSMutableString* row = [NSMutableString string];
+  for (NSString* name in names) {
+    if (row.length + name.length > 800) {
+      page_logf("%s %s", what, row.UTF8String ?: "");
+      [row setString:@""];
+    }
+    [row appendFormat:@"%@ ", name];
+  }
+  page_logf("%s %s", what, row.length > 0 ? row.UTF8String : "none");
+}
+
+// The method and class names that can take part in this, once: names of Apple's code only.
+static void page_log_code() {
+  auto wanted = [](const char* name, std::initializer_list<const char*> words) {
+    for (const char* w : words) {
+      if (strcasestr(name, w)) return true;
+    }
+    return false;
+  };
+  for (const char* clsName : {"AAUIAppleAccountViewController", "AAUIRemoteUIController", "RUILoader"}) {
+    Class cls = objc_getClass(clsName);
+    if (!cls) continue;
+    unsigned int count = 0;
+    Method* list = class_copyMethodList(cls, &count);
+    NSMutableArray<NSString*>* names = [NSMutableArray array];
+    for (unsigned int i = 0; i < count; i++) {
+      const char* sel = sel_getName(method_getName(list[i]));
+      if (wanted(sel, {"security", "contactSpec", "remote", "fetch", "preload", "spinner", "serverUI",
+                       "loadRequest", "cache", "prewarm", "personalInfo"})) {
+        [names addObject:[NSString stringWithUTF8String:sel] ?: @"?"];
+      }
+    }
+    free(list);
+    page_log_names(clsName, names);
+  }
+  NSMutableArray<NSString*>* classes = [NSMutableArray array];
+  for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+    const char* image = _dyld_get_image_name(i);
+    if (!image || !(strstr(image, "/AppleAccount") || strstr(image, "/RemoteUI") ||
+                    strstr(image, "/AuthKitUI"))) {
+      continue;
+    }
+    unsigned int count = 0;
+    const char** list = objc_copyClassNamesForImage(image, &count);
+    for (unsigned int j = 0; j < count; j++) {
+      if (wanted(list[j], {"prefetch", "preload", "remoteui", "prewarm", "pagecache", "pageloader",
+                           "security"})) {
+        [classes addObject:[NSString stringWithUTF8String:list[j]] ?: @"?"];
+      }
+    }
+    free(list);
+  }
+  page_log_names("classes", classes);
+}
+
+static void (*orig_page_security_tap)(id, SEL, id) = nullptr;
+static void hook_page_security_tap(id self, SEL _cmd, id spec) {
+  page_logf("tapped security");
+  if (orig_page_security_tap) orig_page_security_tap(self, _cmd, spec);
+}
+
+static void (*orig_page_contact_tap)(id, SEL, id) = nullptr;
+static void hook_page_contact_tap(id self, SEL _cmd, id spec) {
+  page_logf("tapped personal information");
+  if (orig_page_contact_tap) orig_page_contact_tap(self, _cmd, spec);
+}
+
+static void (*orig_page_spin)(id, SEL, id) = nullptr;
+static void hook_page_spin(id self, SEL _cmd, id spec) {
+  page_log_callers("spinner starts");
+  if (orig_page_spin) orig_page_spin(self, _cmd, spec);
+}
+
+static void (*orig_page_spin_stop)(id, SEL) = nullptr;
+static void hook_page_spin_stop(id self, SEL _cmd) {
+  if (account_page_loading_row(self) != nil) page_log_callers("spinner stops");
+  if (orig_page_spin_stop) orig_page_spin_stop(self, _cmd);
+}
+
+static void (*orig_page_task_resume)(id, SEL) = nullptr;
+static const char kPageTaskKey = 0;
+static void hook_page_task_resume(id self, SEL _cmd) {
+  NSURLSessionTask* task = (NSURLSessionTask*)self;
+  if (is_account_page_url(task.originalRequest.URL) && !objc_getAssociatedObject(self, &kPageTaskKey)) {
+    objc_setAssociatedObject(self, &kPageTaskKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    static std::atomic<uint32_t> s_task{0};
+    uint32_t no = s_task.fetch_add(1, std::memory_order_relaxed) + 1;
+    char what[200];
+    snprintf(what, sizeof(what), "request %u sent %s", no,
+             path_for_log(task.originalRequest.URL.path).UTF8String ?: "/");
+    page_log_callers(what);
+    for (int64_t sec : {3, 15, 65}) {
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, sec * static_cast<int64_t>(NSEC_PER_SEC)),
+                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSHTTPURLResponse* hr = [task.response isKindOfClass:[NSHTTPURLResponse class]]
+            ? (NSHTTPURLResponse*)task.response : nil;
+        NSError* err = task.error;
+        page_logf("request %u after %lld s: state=%ld http=%ld type=%s bytes=%lld err=%s:%ld", no,
+                  static_cast<long long>(sec), static_cast<long>(task.state),
+                  static_cast<long>(hr.statusCode), hr.MIMEType.UTF8String ?: "none",
+                  static_cast<long long>(task.countOfBytesReceived),
+                  err.domain.UTF8String ?: "none", static_cast<long>(err.code));
+      });
+    }
+  }
+  if (orig_page_task_resume) orig_page_task_resume(self, _cmd);
+}
+
 // RemoteUI loads these pages. Log how each request ends there too, whichever screen started it.
 static void (*orig_rui_fail)(id, SEL, NSError*, NSURLRequest*) = nullptr;
 static void hook_rui_fail(id self, SEL _cmd, NSError* err, NSURLRequest* req) {
   NSURL* u = [req isKindOfClass:[NSURLRequest class]] ? req.URL : nil;
+  if (is_account_page_url(u)) {
+    page_logf("RemoteUI failed err=%s:%ld", err.domain.UTF8String ?: "none", static_cast<long>(err.code));
+  }
   logf("RemoteUI failed host=%s path=%s err=%s:%ld", u.host.UTF8String ?: "?",
        path_for_log(u.path).UTF8String ?: "/", err.domain.UTF8String ?: "none",
        static_cast<long>(err.code));
@@ -1503,6 +1668,9 @@ static BOOL hook_rui_valid(id self, SEL _cmd, id response, NSURLRequest* req) {
   BOOL valid = orig_rui_valid ? orig_rui_valid(self, _cmd, response, req) : YES;
   if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
     NSHTTPURLResponse* hr = (NSHTTPURLResponse*)response;
+    if (is_account_page_url(hr.URL)) {
+      page_logf("RemoteUI response http=%ld valid=%d", static_cast<long>(hr.statusCode), valid ? 1 : 0);
+    }
     logf("RemoteUI response host=%s path=%s http=%ld type=%s valid=%d", hr.URL.host.UTF8String ?: "?",
          path_for_log(hr.URL.path).UTF8String ?: "/", static_cast<long>(hr.statusCode),
          hr.MIMEType.UTF8String ?: "none", valid ? 1 : 0);
@@ -1531,6 +1699,7 @@ static bool stop_identity_order(id task, id response, const char* tag, bool know
   }
   bool handled = status == 433 || status == 434 || (knowsOnly433To435 && status == 435);
   bool stop = !handled && (knowsOnly433To435 || count > kIdentityOrderMax);
+  if (is_account_page_url(hr.URL)) page_logf("AuthKit %s http=%ld stop=%d", tag, status, stop ? 1 : 0);
   logf("AuthKit %s host=%s path=%s http=%ld count=%ld%s", tag, hr.URL.host.UTF8String ?: "?",
        path_for_log(hr.URL.path).UTF8String ?: "/", status, count, stop ? " -> not sent again" : "");
   return stop;
@@ -1748,7 +1917,13 @@ static void hook_ak_srl_sign_req_comp(id self, SEL _cmd, NSMutableURLRequest* re
                                       void (^completion)(BOOL, NSError*)) {
   if (orig_ak_srl_sign_req_comp) {
     void (^cb)(BOOL, NSError*) = completion ? [completion copy] : nil;
+    bool page = g_is_preferences && is_account_page_url(req.URL);
+    if (page) page_log_callers("signing");
     orig_ak_srl_sign_req_comp(self, _cmd, req, ^(BOOL ok, NSError* err) {
+      if (page) {
+        page_logf("signed ok=%d err=%s:%ld", ok ? 1 : 0, err.domain.UTF8String ?: "none",
+                  static_cast<long>(err.code));
+      }
       if (ok) align_webview_request(req);
       if (cb) cb(ok, err);
     });
@@ -6321,6 +6496,11 @@ void install_all_hooks() {
       added += hook_method("AAUIAppleAccountViewController", "_loadRemoteRequest:withIdentifier:preparation:completion:", false, (IMP)hook_aaui_load_remote, (IMP*)&orig_aaui_load_remote);
       added += hook_method("AAUIAppleAccountViewController", "_getServerUILoadDelegateWithCompletion:", false, (IMP)hook_aaui_get_load_delegate, (IMP*)&orig_aaui_get_load_delegate);
       added += hook_method("AAUIAppleAccountViewController", "remoteUIController:didReceiveHTTPResponse:", false, (IMP)hook_aaui_page_response, (IMP*)&orig_aaui_page_response);
+      added += hook_method("AAUIAppleAccountViewController", "_securitySpecifierWasTapped:", false, (IMP)hook_page_security_tap, (IMP*)&orig_page_security_tap);
+      added += hook_method("AAUIAppleAccountViewController", "_contactSpecifierWasTapped:", false, (IMP)hook_page_contact_tap, (IMP*)&orig_page_contact_tap);
+      added += hook_method("AAUIAppleAccountViewController", "_startSpinnerInSpecifier:", false, (IMP)hook_page_spin, (IMP*)&orig_page_spin);
+      added += hook_method("AAUIAppleAccountViewController", "_stopSpinnerInActiveSpecifier", false, (IMP)hook_page_spin_stop, (IMP*)&orig_page_spin_stop);
+      added += hook_method("__NSCFLocalDataTask", "resume", false, (IMP)hook_page_task_resume, (IMP*)&orig_page_task_resume);
       added += hook_method("IDSSignInController", "signInTimeout", false, (IMP)hook_ids_signin_timeout, (IMP*)&orig_ids_signin_timeout);
       added += hook_method("IDSSignInController", "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", false, (IMP)hook_ids_signin_cred, (IMP*)&orig_ids_signin_cred);
       added += hook_method("IDSSignInController", "signInUsername:onService:waitUntilRegistered:withCompletion:", false, (IMP)hook_ids_signin_user, (IMP*)&orig_ids_signin_user);
@@ -6485,6 +6665,11 @@ void install_all_hooks() {
          orig_aaui_load_remote != nullptr, orig_aaui_get_load_delegate != nullptr,
          orig_aaui_page_response != nullptr, orig_rui_fail != nullptr, orig_rui_valid != nullptr,
          orig_ak_ctx_headers != nullptr, orig_ak_ctx_request != nullptr);
+    page_logf("v" IDROID_PKG_VERSION " hooks: security=%d contact=%d spin=%d/%d resume=%d",
+              orig_page_security_tap != nullptr, orig_page_contact_tap != nullptr,
+              orig_page_spin != nullptr, orig_page_spin_stop != nullptr,
+              orig_page_task_resume != nullptr);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ page_log_code(); });
   }
   if (added > 0) {
     logf("installed %d ObjC hooks (auth=%d store=%d cdpd=%d akd=%d installd=%d)",
