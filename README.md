@@ -82,7 +82,7 @@ The built packages are output to `out/dev.idroid.ext.appleauth_<version>_iphoneo
 1. Restart iDroid after installation and open **Settings**.
 2. Tap **Sign in to your iPhone** and enter your Apple Account **email address** and password (avoid using a phone number as the username, which can fail with *"Verification Failed"*).
 3. Complete the **Two-Factor Authentication (2FA)** prompt when asked.
-4. **First-time iCloud login note**: On the very first iCloud sign-in, the on-device qualification service automatically downloads and caches ~55 MB from Apple's official CDN (typically ~30 seconds). Subsequent sign-ins use the local cache and complete in under a second.
+4. **First-time iCloud login note**: On the very first iCloud sign-in, the on-device qualification service automatically downloads and caches ~55 MB from Apple's official CDN (typically ~30 seconds). Subsequent sign-ins use the local cache and complete in under a second. If a new account or one that has never enabled iCloud fails with `ICLOUD_UNSUPPORTED_DEVICE`, sign in once on the web at [icloud.com](https://www.icloud.com/) (or [icloud.com.cn](https://www.icloud.com.cn/) for mainland China accounts) to accept the iCloud terms first, then retry on iDroid (see [Troubleshooting](https://iauth.cc/troubleshooting/#unsupported-device) / [issue #1](https://github.com/tiann/iauth/issues/1)).
 
 ### 2. Browse & Install Apps from the App Store
 
@@ -127,6 +127,7 @@ The paths below are inside the bootstrap. On **RootHide** a terminal in the iOS 
   - `/tmp/fairplayd.log` — Offline FairPlay decryption daemon
   - `/tmp/auth-compat.log` — Compatibility layer trace log
 - **Run built-in self-test**: Create `/tmp/.run-auth-selftest` before booting iDroid; after startup, inspect `/tmp/auth-selftest.log`.
+- **`ICLOUD_UNSUPPORTED_DEVICE` after 2FA**: Sign in once on the web at [icloud.com](https://www.icloud.com/) (or [icloud.com.cn](https://www.icloud.com.cn/) for mainland China accounts) and accept the iCloud terms—signing in only at `account.apple.com` is not enough. Accounts already used on a real Apple device also succeed more reliably; if it persists, reset local auth state below or see [issue #1](https://github.com/tiann/iauth/issues/1).
 - **Reset local auth state**: Remove files under `/var/db/idroid-auth/` and restart iDroid to reprovision a fresh device identity.
 - **Uninstall**: Remove `dev.idroid.ext.appleauth` via **Irisin** or `dpkg -r dev.idroid.ext.appleauth`, then restart iDroid.
 
